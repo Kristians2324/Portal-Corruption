@@ -103,7 +103,8 @@ pub fn try_handle_boss_death(
     death_pos: Option<[f64; 3]>,
     particles: Option<&ParticlePalette>,
 ) -> bool {
-    if strip_ns(kind) != "wither" {
+    let short = strip_ns(kind);
+    if !matches!(short, "wither" | "piglin_brute") {
         return false;
     }
 
@@ -115,6 +116,13 @@ pub fn try_handle_boss_death(
         (None, Vec::new())
     };
 
+    if short == "piglin_brute"
+        && !crate::boss::is_hoglin_sovereign_tags(&tags)
+        && !state.known_sovereigns.contains(&entity_id)
+    {
+        return false;
+    }
+
     let Some(rift_idx) = match_wither_boss_rift_idx(state, entity_uuid, &tags) else {
         return false;
     };
@@ -124,6 +132,8 @@ pub fn try_handle_boss_death(
     let Some(rift_id) = pacify_and_start_regression(state, rift_idx) else {
         return false;
     };
+    state.known_sovereigns.remove(&entity_id);
+    crate::boss::remove_boss_bar_for_rift(host, state, rift_id);
 
     // Release PersistenceRequired on surviving Citadel/Outpost Nether mobs around this Rift
     // so they remain for the player to finish off, yet can also wander off and despawn naturally.
@@ -154,7 +164,7 @@ pub fn try_handle_boss_death(
     }
 
     let msg = format!(
-        "[Rift Bleed] The Sovereign of Rift #{} at ({}, {}, {}) is vanquished! Corruption halts, the Overworld begins reclaiming the land, and this portal is now permanently safe.",
+        "[Rift Bleed] The Hoglin Sovereign of Rift #{} at ({}, {}, {}) is vanquished! Corruption halts, the Overworld begins reclaiming the land, and this portal is now permanently safe.",
         rift_id, center[0], center[1], center[2]
     );
     let fx_pos = death_pos.unwrap_or([
@@ -164,6 +174,17 @@ pub fn try_handle_boss_death(
     ]);
 
     if let Some(ow) = host.level(OVERWORLD) {
+        if short == "piglin_brute" {
+            crate::boss::drop_boss_trophy_loot(host, ow, fx_pos);
+            let _ = ow.play_sound(
+                host,
+                "minecraft:entity.hoglin.death",
+                fx_pos,
+                SoundSource::Hostile,
+                2.0,
+                0.60,
+            );
+        }
         if let Some(pal) = particles {
             let _ = ow.send_particles(
                 host,
@@ -1054,6 +1075,12 @@ mod tests {
 
         let matched = match_wither_boss_rift_idx(&st, Some(boss_id), &[]);
         assert_eq!(matched, Some(0));
+        let hoglin_tag_matched = match_wither_boss_rift_idx(
+            &st,
+            None,
+            &["rift_bleed:hoglin_sovereign".into(), "rift_bleed:rift_1".into()],
+        );
+        assert_eq!(hoglin_tag_matched, Some(0));
         pacify_and_start_regression(&mut st, 0);
 
         assert!(st.rifts[0].pacified);

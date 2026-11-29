@@ -10,21 +10,21 @@ use mod_api::{
     Text,
 };
 
-const BASTION_CHECK_INTERVAL_TICKS: u64 = 80;
+const BASTION_CHECK_INTERVAL_TICKS: u64 = 120;
 const BASTION_OFFSET_TICK: u64 = 40;
-const MIN_RIFT_BLOCKS_FOR_BASTION: u64 = 160_000;
+const MIN_RIFT_BLOCKS_FOR_BASTION: u64 = 145_000;
 const MIN_RADIUS_SQ_FOR_BASTION: i64 = 96 * 96;
 const MIN_DEEPEN_RADIUS_FOR_BASTION: i32 = 22;
-const SECOND_BASTION_BLOCKS: u64 = 380_000;
-const SECOND_BASTION_RING_RADIUS: i32 = 104;
+const SECOND_BASTION_BLOCKS: u64 = 340_000;
+const SECOND_BASTION_RING_RADIUS: i32 = 112;
 const THIRD_BASTION_BLOCKS: u64 = 600_000;
-const THIRD_BASTION_RING_RADIUS: i32 = 125;
-const EXTRA_BASTION_BLOCKS_STEP: u64 = 140_000;
-const MIN_BASTION_SPACING: i64 = 112;
+const THIRD_BASTION_RING_RADIUS: i32 = 134;
+const EXTRA_BASTION_BLOCKS_STEP: u64 = 240_000;
+const MIN_BASTION_SPACING: i64 = 170;
 /// Keeps Bastions strictly on the corrupted outskirts so the portal epicenter
 /// stays clear for the unique central Citadel.
-pub const MIN_BASTION_PORTAL_DIST: i64 = 88;
-const MIN_PLAYER_DIST_FOR_BASTION: i64 = 52;
+pub const MIN_BASTION_PORTAL_DIST: i64 = 92;
+const MIN_PLAYER_DIST_FOR_BASTION: i64 = 96;
 
 /// Follows `#minecraft:has_structure/bastion_remnant`: Bastion Remnants form in
 /// Crimson Forest, Warped Forest, Soul Sand Valley, and Nether Wastes — never Basalt Deltas.
@@ -214,7 +214,7 @@ pub fn site_outside_epicenters(state: &RiftState, cx: i32, cz: i32) -> bool {
         .citadels
         .iter()
         .all(|c| horiz_dist_sq(*c, [cx, 64, cz]) >= min_sq);
-    let out_sq = 56 * 56;
+    let out_sq = 210 * 210;
     let clear_outposts = state
         .outposts
         .iter()
@@ -880,9 +880,16 @@ fn build_fallback_bastion_keep(
         let mut nbt = Compound::new();
         nbt.insert("IsImmuneToZombification".into(), mod_api::Tag::Byte(1));
         nbt.insert("PersistenceRequired".into(), mod_api::Tag::Byte(1));
+        if strip_ns(kind) == "hoglin" {
+            nbt.insert("CannotBeHunted".into(), mod_api::Tag::Byte(1));
+        }
         let ox = f64::from(origin[0]) + ((idx as f64) - 2.0) * 2.0;
         let oz = f64::from(origin[2]) + (((idx % 2) as f64) - 0.5) * 2.5;
-        let _ = host.summon(OVERWORLD, kind, [ox, f64::from(origin[1] + 1), oz], nbt);
+        if let Some(eid) = host.summon(OVERWORLD, kind, [ox, f64::from(origin[1] + 1), oz], nbt)
+            && let Some(ent) = host.entity(eid)
+        {
+            let _ = ent.add_tag(host, "rift_bleed:nether_ally");
+        }
     }
 }
 
@@ -921,9 +928,9 @@ mod tests {
             contained: false,
             flavor: NetherFlavor::CrimsonForest,
             age_ticks: 20_000,
-            corrupted_blocks: 200_000,
-            max_radius_sq: 60 * 60,
-            ring_radius: 60,
+            corrupted_blocks: 260_000,
+            max_radius_sq: 120 * 120,
+            ring_radius: 120,
             ring_columns: build_ring_columns(200, 200, 60),
             active_column: None,
             deepen_radius: 28,
@@ -944,18 +951,22 @@ mod tests {
     #[test]
     fn bastion_requires_heavy_deep_corruption_and_rarity_limits() {
         let mut rift = sample_rift();
-        rift.max_radius_sq = 100 * 100;
+        rift.max_radius_sq = 120 * 120;
         rift.ring_radius = 120;
         assert!(rift_eligible_for_bastion(&rift));
 
         let mut small = sample_rift();
         small.corrupted_blocks = 80_000;
-        small.max_radius_sq = 100 * 100;
+        small.max_radius_sq = 120 * 120;
         assert!(!rift_eligible_for_bastion(&small));
+
+        let mut mid_small = sample_rift();
+        mid_small.corrupted_blocks = 120_000;
+        assert!(!rift_eligible_for_bastion(&mid_small));
 
         let mut shallow = sample_rift();
         shallow.deepen_radius = 10;
-        shallow.max_radius_sq = 100 * 100;
+        shallow.max_radius_sq = 120 * 120;
         assert!(!rift_eligible_for_bastion(&shallow));
 
         rift.contained = true;
@@ -964,8 +975,8 @@ mod tests {
         rift.contained = false;
         rift.bastions_placed = 1;
         assert!(!rift_eligible_for_bastion(&rift));
-        rift.corrupted_blocks = 550_000;
-        rift.ring_radius = 120;
+        rift.corrupted_blocks = 360_000;
+        rift.ring_radius = 116;
         assert!(rift_eligible_for_bastion(&rift));
 
         rift.pacified = true;
@@ -976,18 +987,18 @@ mod tests {
         assert!(!rift_eligible_for_bastion(&rift));
 
         // Giant spreading wastelands dynamically unlock 3rd+ Bastions whenever territory expands.
-        rift.corrupted_blocks = 900_000;
-        rift.ring_radius = 150;
+        rift.corrupted_blocks = 650_000;
+        rift.ring_radius = 140;
         assert!(rift_eligible_for_bastion(&rift));
 
         // Connected wasteland pools corrupted territory across touching rifts for Bastion unlocks.
         let mut r1 = sample_rift();
-        r1.corrupted_blocks = 90_000;
+        r1.corrupted_blocks = 80_000;
         r1.max_radius_sq = 100 * 100;
         let mut r2 = sample_rift();
         r2.id = 2;
         r2.center = [260, 64, 200];
-        r2.corrupted_blocks = 90_000;
+        r2.corrupted_blocks = 80_000;
         r2.max_radius_sq = 35 * 35;
 
         let mut st = RiftState::new();
@@ -1002,9 +1013,9 @@ mod tests {
         st.rifts[1].pacified = true;
         assert!(!site_outside_epicenters(&st, 220, 210));
         assert!(!site_outside_epicenters(&st, 280, 200));
-        assert!(site_outside_epicenters(&st, 100, 200));
+        assert!(site_outside_epicenters(&st, 80, 150));
         let isolated = st.connected_wasteland_for(0);
-        assert_eq!(isolated.total_corrupted_blocks, 90_000);
+        assert_eq!(isolated.total_corrupted_blocks, 80_000);
         assert!(!wasteland_eligible_for_bastion(&st.rifts[0], isolated));
     }
 

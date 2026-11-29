@@ -525,11 +525,59 @@ fn is_burnable_overworld_growth(short: &str) -> bool {
             | "chorus_plant"
             | "chorus_flower"
             | "sculk_vein"
+            | "creaking_heart"
             | "small_amethyst_bud"
             | "medium_amethyst_bud"
             | "large_amethyst_bud"
             | "amethyst_cluster"
     )
+}
+
+/// True for any Overworld living foliage, tree block, wet/cold block, or fluid
+/// that must never survive inside actively corrupted Nether territory.
+/// Deliberately excludes dry stone/dirt/gravel/paths and Nether blocks so ~2-12%
+/// scarred stone remnants and scavenged Outpost masonry stay untouched.
+pub fn is_must_corrupt_surface_block(name: &str) -> bool {
+    if is_protected_block(name) || is_preserved_ore(name) || is_nether_terrain_block(name) || is_air_like(name) {
+        return false;
+    }
+    if is_water_like(name) || is_snow_or_ice(name) || is_open_space(name) {
+        return true;
+    }
+    let short = strip_ns(name);
+    if is_burnable_overworld_growth(short) {
+        return true;
+    }
+    if short.ends_with("_leaves")
+        || matches!(
+            short,
+            "azalea"
+                | "flowering_azalea"
+                | "red_mushroom_block"
+                | "brown_mushroom_block"
+                | "wet_sponge"
+                | "grass_block"
+                | "moss_block"
+                | "pale_moss_block"
+                | "mycelium"
+                | "podzol"
+                | "mud"
+                | "muddy_mangrove_roots"
+                | "clay"
+                | "farmland"
+                | "mangrove_roots"
+                | "bamboo_block"
+                | "stripped_bamboo_block"
+                | "mushroom_stem"
+        )
+    {
+        return true;
+    }
+    (short.ends_with("_log") || short.ends_with("_wood"))
+        && !short.starts_with("crimson_")
+        && !short.starts_with("warped_")
+        && !short.starts_with("stripped_crimson_")
+        && !short.starts_with("stripped_warped_")
 }
 
 fn is_overworld_wood_prefix(prefix: &str) -> bool {
@@ -596,37 +644,32 @@ fn pick_warped_wood_replacement(
     h: u64,
 ) -> &'static str {
     let roll = h % 20;
-    if allow_burn && roll == 19 {
-        return "minecraft:air";
-    }
     match flavor {
         NetherFlavor::WarpedForest => {
-            if allow_burn && roll == 18 {
+            if allow_burn && roll >= 18 {
                 dark_id
             } else {
                 warped_id
             }
         }
         NetherFlavor::SoulSandValley | NetherFlavor::BasaltDeltas => match roll {
-            0..=10 => dark_id,
-            11..=17 => crimson_id,
-            _ if allow_burn => "minecraft:air",
-            _ => dark_id,
+            0..=12 => dark_id,
+            _ => crimson_id,
         },
         NetherFlavor::CrimsonForest | NetherFlavor::NetherWastes => match roll {
             0..=15 => crimson_id,
-            16..=17 => dark_id,
-            _ if allow_burn => "minecraft:air",
             _ => dark_id,
         },
     }
 }
 
 fn transform_wood_and_foliage(
+    pos: [i32; 3],
     short: &str,
     flavor: NetherFlavor,
     h: u64,
 ) -> Option<TransformOutcome> {
+    let tree_h = spatial_hash(pos[0] >> 2, 0, pos[2] >> 2, 0x72EE_B10C);
     let is_stripped_overworld_log = short
         .strip_suffix("_log")
         .or_else(|| short.strip_suffix("_wood"))
@@ -643,7 +686,8 @@ fn transform_wood_and_foliage(
             "mangrove_roots" | "bamboo_block" | "stripped_bamboo_block" | "mushroom_stem"
         );
     if is_overworld_log {
-        // Wood always burns, rots away, or warps into Nether stems / charred basalt — never stays Overworld wood.
+        // Logs & trunks NEVER vanish into air — they warp cohesively into biome-matched Nether
+        // stems/hyphae or petrify into solid volcanic basalt/blackstone so trees keep their shape!
         let (crimson_stem, warped_stem) = if is_stripped_overworld_log {
             if short.ends_with("_wood") {
                 (
@@ -662,28 +706,40 @@ fn transform_wood_and_foliage(
             ("minecraft:crimson_stem", "minecraft:warped_stem")
         };
 
-        let roll = h % 20;
+        let troll = tree_h % 20;
         let replacement = match flavor {
-            NetherFlavor::CrimsonForest => match roll {
-                0..=11 => crimson_stem,
-                12..=16 => "minecraft:basalt",
-                _ => "minecraft:air",
+            NetherFlavor::CrimsonForest => {
+                if troll < 18 {
+                    crimson_stem
+                } else {
+                    "minecraft:basalt"
+                }
+            }
+            NetherFlavor::WarpedForest => {
+                if troll < 18 {
+                    warped_stem
+                } else {
+                    "minecraft:basalt"
+                }
+            }
+            NetherFlavor::BasaltDeltas => match h % 20 {
+                0..=14 => "minecraft:basalt",
+                15..=17 => "minecraft:polished_basalt",
+                _ => "minecraft:blackstone",
             },
-            NetherFlavor::WarpedForest => match roll {
-                0..=11 => warped_stem,
-                12..=16 => "minecraft:basalt",
-                _ => "minecraft:air",
+            NetherFlavor::SoulSandValley => match h % 20 {
+                0..=13 => "minecraft:basalt",
+                _ => "minecraft:blackstone",
             },
-            NetherFlavor::SoulSandValley | NetherFlavor::BasaltDeltas => match roll {
-                0..=11 => "minecraft:basalt",
-                12..=14 => "minecraft:blackstone",
-                _ => "minecraft:air",
-            },
-            NetherFlavor::NetherWastes => match roll {
-                0..=4 => crimson_stem,
-                5..=12 => "minecraft:basalt",
-                _ => "minecraft:air",
-            },
+            NetherFlavor::NetherWastes => {
+                if troll < 12 {
+                    crimson_stem
+                } else if h % 5 == 0 {
+                    "minecraft:blackstone"
+                } else {
+                    "minecraft:basalt"
+                }
+            }
         };
         return Some(TransformOutcome::replace(replacement));
     }
@@ -810,15 +866,56 @@ fn transform_wood_and_foliage(
             "azalea" | "flowering_azalea" | "red_mushroom_block" | "brown_mushroom_block"
         )
     {
-        let replacement = match (flavor, h % 100) {
-            (_, 0..=3) => "minecraft:shroomlight",
-            (NetherFlavor::CrimsonForest, 4..=51) => "minecraft:nether_wart_block",
-            (NetherFlavor::WarpedForest, 4..=51) => "minecraft:warped_wart_block",
-            (NetherFlavor::SoulSandValley | NetherFlavor::BasaltDeltas, 4..=16) => {
-                "minecraft:basalt"
+        // Tree canopies NEVER vanish into floating fragments — leaves warp into solid wart caps
+        // or petrify into volcanic/fossil stone matching the biome!
+        let troll = tree_h % 20;
+        let roll = h % 100;
+        let replacement = match flavor {
+            NetherFlavor::CrimsonForest => {
+                if roll < 5 {
+                    "minecraft:shroomlight"
+                } else if troll >= 18 && roll >= 65 {
+                    "minecraft:blackstone"
+                } else {
+                    "minecraft:nether_wart_block"
+                }
             }
-            (NetherFlavor::NetherWastes, 4..=28) => "minecraft:nether_wart_block",
-            _ => "minecraft:air",
+            NetherFlavor::WarpedForest => {
+                if roll < 5 {
+                    "minecraft:shroomlight"
+                } else if troll >= 18 && roll >= 65 {
+                    "minecraft:blackstone"
+                } else {
+                    "minecraft:warped_wart_block"
+                }
+            }
+            NetherFlavor::BasaltDeltas => match roll {
+                0..=4 => "minecraft:magma_block",
+                5..=54 => "minecraft:basalt",
+                55..=82 => "minecraft:smooth_basalt",
+                _ => "minecraft:blackstone",
+            },
+            NetherFlavor::SoulSandValley => match roll {
+                0..=2 => "minecraft:shroomlight",
+                3..=48 => "minecraft:soul_soil",
+                49..=78 => "minecraft:basalt",
+                _ => "minecraft:blackstone",
+            },
+            NetherFlavor::NetherWastes => {
+                if troll < 12 {
+                    if roll < 4 {
+                        "minecraft:shroomlight"
+                    } else {
+                        "minecraft:nether_wart_block"
+                    }
+                } else {
+                    match roll {
+                        0..=4 => "minecraft:magma_block",
+                        5..=59 => "minecraft:blackstone",
+                        _ => "minecraft:basalt",
+                    }
+                }
+            }
         };
         return Some(TransformOutcome::replace(replacement));
     }
@@ -1061,7 +1158,7 @@ pub fn transform_block(
         });
     }
 
-    if let Some(wood_out) = transform_wood_and_foliage(short, flavor, h) {
+    if let Some(wood_out) = transform_wood_and_foliage(pos, short, flavor, h) {
         return wood_out;
     }
 
@@ -1551,9 +1648,25 @@ mod tests {
                     true,
                 );
                 assert!(
-                    oak.block.is_some() && oak.block != Some("minecraft:stripped_oak_log"),
-                    "Overworld wood must burn, rot, or warp into Nether material (got {:?})",
+                    oak.block.is_some()
+                        && oak.block != Some("minecraft:air")
+                        && oak.block != Some("minecraft:stripped_oak_log"),
+                    "Overworld logs must stay solid tree-shaped Nether material without vanishing (got {:?})",
                     oak.block
+                );
+
+                let leaves = transform_block(
+                    [x, 78, x * 7],
+                    "minecraft:oak_leaves",
+                    "minecraft:air",
+                    "minecraft:oak_log",
+                    flavor,
+                    true,
+                );
+                assert!(
+                    leaves.block.is_some() && leaves.block != Some("minecraft:air"),
+                    "Overworld leaves must stay solid tree-shaped Nether canopy without gaps (got {:?})",
+                    leaves.block
                 );
             }
         }

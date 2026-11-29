@@ -1,5 +1,8 @@
 mod atmosphere;
 mod bastion;
+mod boss;
+mod boss_model;
+mod boss_textures;
 mod citadel;
 mod containment;
 mod corruption;
@@ -14,8 +17,8 @@ mod types;
 use atmosphere::{ClientAtmosphere, ParticlePalette};
 use containment::{ContainmentOutcome, ContainmentView, evaluate_chamber, inspect_portal_cluster};
 use corruption::{
-    SURFACE_CRUST_DEPTH, is_air_like, is_nether_terrain_block, is_preserved_ore,
-    is_protected_block, is_snow_or_ice, is_water_like, rift_deepen_ops_per_tick,
+    SURFACE_CRUST_DEPTH, is_air_like, is_must_corrupt_surface_block, is_nether_terrain_block,
+    is_preserved_ore, is_protected_block, is_snow_or_ice, is_water_like, rift_deepen_ops_per_tick,
     rift_surface_ops_per_tick, surface_column_y_range, transform_block,
 };
 use loot::ItemPalette;
@@ -30,20 +33,24 @@ use mod_api::{
     BlockChangedEvent, BlockSpreadEvent, BlockUpdateFlags, BucketEmptyEvent, ClientHost,
     ClientLevelLoadEvent, ClientLevelUnloadEvent, ClientTickPostEvent, Command,
     CommandArgumentValue, ComputeFogColorEvent, ContainerLootFilledEvent, CreateFluidSourceEvent,
-    ExplosionDetonateEvent, FillBucketEvent, FinalizeSpawnEvent, Flow, FluidLevelChangeEvent,
-    Heightmap, Hooks, Host, HostSide, Identifier, ItemStack, LevelDimension, LevelHost,
-    LevelRandomHost, LevelRef, LevelTickPostEvent, LivingChangeTargetEvent,
-    LivingConversionPreEvent, LivingDeathEvent, LivingIncomingDamageEvent, LootDropsEvent,
-    MobSpawnPlacementCheckEvent, MobSpawnPositionCheckEvent, MusicEvent, ParticleOptions,
-    PortalCreateEvent, PotentialSpawnsEvent, RegisterCommandsEvent, Registrar,
-    RegistrationContext, RenderFogEvent, RunModCommandEvent, ServerHost, ServerStartedEvent,
-    ServerStoppingEvent, SoundSource, Text, WorldLifecycleEvent, WorldPhase, WorldSavedEvent,
+    EntityJoinLevelEvent, EntitySizeEvent, ExplosionDetonateEvent, FillBucketEvent,
+    FinalizeSpawnEvent, Flow,
+    FluidLevelChangeEvent, Heightmap, Hooks, Host, HostSide, Identifier, ItemStack,
+    LevelDimension, LevelHost, LevelRandomHost, LevelRef, LevelTickPostEvent,
+    LivingChangeTargetEvent, LivingConversionPreEvent, LivingDeathEvent, LivingIncomingDamageEvent,
+    LootDropsEvent, MobSpawnPlacementCheckEvent, MobSpawnPositionCheckEvent, MusicEvent,
+    ParticleOptions, PayloadId, PortalCreateEvent, PotentialSpawnsEvent, RegisterCommandsEvent,
+    RegisterLayerDefinitionsEvent, RegisterRuntimeSpritesEvent, Registrar, RegistrationContext,
+    RenderFogEvent, RenderLevelStageEvent, RenderLivingPreEvent, RunModCommandEvent, ServerHost,
+    ServerStartedEvent,
+    ServerStoppingEvent, SoundSource, Text, ToClient, WorldLifecycleEvent, WorldPhase,
+    WorldSavedEvent,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MAX_CORE_FORCED_CHUNKS: usize = 16;
-const MAX_FRONTIER_FORCED_CHUNKS: usize = 40;
+const MAX_FRONTIER_FORCED_CHUNKS: usize = 64;
 
 /// Re-entrancy-safe ingress queues populated by hooks (`block_changed`, `portal_create`, etc.)
 /// without ever holding this lock across a host call.
@@ -54,6 +61,7 @@ struct HookQueues {
     pending_water_evap: Vec<[i32; 3]>,
     pending_bucket_evap: Vec<(u128, [i32; 3])>,
     pending_deaths: Vec<mobs::PendingDeath>,
+    pending_nether_joins: Vec<u32>,
 }
 
 impl HookQueues {
@@ -81,6 +89,8 @@ pub struct Mod {
     atmo: Mutex<ClientAtmosphere>,
     particles: Mutex<Option<ParticlePalette>>,
     items: Mutex<Option<ItemPalette>>,
+    boss_anim_payload: Mutex<Option<ToClient<boss_model::BossAnimPacket>>>,
+    client_boss: Arc<Mutex<boss_model::ClientBossRenderer>>,
 }
 
 struct ServerContainmentView<'a> {
@@ -190,12 +200,12 @@ pub(crate) fn collect_desired_forced_chunks(state: &RiftState) -> (HashSet<[i32;
             cands.push([x >> 4, z >> 4]);
         }
         let mut added_surf = 0usize;
-        for col in rift.ring_columns.iter().rev().take(64) {
+        for col in rift.ring_columns.iter().rev().take(96) {
             let c = [col[0] >> 4, col[1] >> 4];
             if !cands.contains(&c) {
                 cands.push(c);
                 added_surf += 1;
-                if added_surf >= 4 {
+                if added_surf >= 6 {
                     break;
                 }
             }
@@ -240,6 +250,31 @@ pub(crate) fn collect_desired_forced_chunks(state: &RiftState) -> (HashSet<[i32;
             }
         }
         per_rift_candidates.push(cands);
+    }
+
+    let mut shared_extras = Vec::new();
+    for col in state.pending_frontier_columns.iter().take(16) {
+        let c = [col[0] >> 4, col[1] >> 4];
+        if !shared_extras.contains(&c) {
+            shared_extras.push(c);
+            if shared_extras.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let mut shore_added = 0usize;
+    for col in state.shore_columns.iter().take(24) {
+        let c = [col[0] >> 4, col[1] >> 4];
+        if !shared_extras.contains(&c) {
+            shared_extras.push(c);
+            shore_added += 1;
+            if shore_added >= 2 {
+                break;
+            }
+        }
+    }
+    if !shared_extras.is_empty() {
+        per_rift_candidates.push(shared_extras);
     }
 
     let mut desired_frontier: Vec<[i32; 2]> = Vec::new();
@@ -297,21 +332,37 @@ fn sync_forced_chunks(host: &mut dyn ServerHost, level: LevelRef, state: &mut Ri
             let _ = cref.set_forced(host, false);
         }
     }
-    for chunk in desired_core {
-        if !state.core_chunks.contains(&chunk)
-            && let Some(cref) = level.chunk_ref(host, chunk)
+    for chunk in &desired_core {
+        if !state.core_chunks.contains(chunk)
+            && let Some(cref) = level.chunk_ref(host, *chunk)
             && cref.set_forced(host, true)
         {
-            state.core_chunks.insert(chunk);
+            state.core_chunks.insert(*chunk);
         }
     }
+    // Remove any frontier chunk promoted to core without unforcing it!
+    state.frontier_chunks.retain(|c| !state.core_chunks.contains(c));
+
+    let desired_set: HashSet<[i32; 2]> = desired_frontier.iter().copied().collect();
 
     for chunk in desired_frontier {
-        if state.core_chunks.contains(&chunk) || state.frontier_chunks.contains(&chunk) {
+        if state.core_chunks.contains(&chunk) {
+            continue;
+        }
+        if let Some(pos) = state.frontier_chunks.iter().position(|&c| c == chunk) {
+            // Refresh LRU order so active frontier/deepen chunks are NEVER evicted mid-column!
+            state.frontier_chunks.remove(pos);
+            state.frontier_chunks.push_back(chunk);
             continue;
         }
         while state.frontier_chunks.len() >= MAX_FRONTIER_FORCED_CHUNKS {
-            if let Some(old) = state.frontier_chunks.pop_front()
+            // Evict the oldest chunk NOT in `desired_set` first; never evict an active target chunk!
+            let evict_idx = state
+                .frontier_chunks
+                .iter()
+                .position(|c| !desired_set.contains(c))
+                .unwrap_or(0);
+            if let Some(old) = state.frontier_chunks.remove(evict_idx)
                 && let Some(cref) = level.chunk_ref(host, old)
             {
                 let _ = cref.set_forced(host, false);
@@ -452,7 +503,7 @@ fn evaluate_rift_containment(host: &mut dyn ServerHost, level: LevelRef, state: 
                         .any(|p| dist_sq(*p, rift.center) <= 22 * 22));
             if seal_attempted {
                 announcements.push(format!(
-                    "[Rift Bleed] Crying Obsidian cannot seal Rift #{} — defeat the Wither Sovereign first!",
+                    "[Rift Bleed] Crying Obsidian cannot seal Rift #{} — defeat the Hoglin Sovereign first!",
                     rift.id
                 ));
             }
@@ -534,27 +585,57 @@ pub fn is_within_evap_basin(state: &RiftState, pos: [i32; 3]) -> bool {
         || best_active_rift_edge_dist(state, pos[0], pos[2]).is_some_and(|e| e >= -0.5)
 }
 
-fn near_monument_footprint(state: &RiftState, x: i32, z: i32) -> bool {
-    state
-        .citadels
+/// Protects built Citadel, Bastion, and Outpost masonry without freezing exterior
+/// corner rivers or wilderness terrain outside a Citadel's octagon or underground caverns.
+fn in_protected_structure_footprint(state: &RiftState, x: i32, z: i32) -> bool {
+    let in_citadel = state.citadels.iter().any(|c| {
+        let dx = x - c[0];
+        let dz = z - c[2];
+        citadel::in_citadel_octagon(dx, dz)
+            || ((dx.abs() <= 3 && dz.abs() <= 31) || (dz.abs() <= 3 && dx.abs() <= 31))
+    });
+    if in_citadel {
+        return true;
+    }
+    if state
+        .bastions
         .iter()
-        .any(|c| (x - c[0]).abs() <= 34 && (z - c[2]).abs() <= 34)
-        || state
-            .bastions
-            .iter()
-            .any(|b| (x - b.center[0]).abs() <= 36 && (z - b.center[2]).abs() <= 36)
-        || state
-            .outposts
-            .iter()
-            .any(|o| (x - o.center[0]).abs() <= 28 && (z - o.center[2]).abs() <= 28)
+        .any(|b| (x - b.center[0]).abs() <= 36 && (z - b.center[2]).abs() <= 36)
+    {
+        return true;
+    }
+    state.outposts.iter().any(|o| {
+        if o.kind.is_underground() {
+            return false;
+        }
+        let half = outposts::outpost_half_extent(o.kind);
+        (x - o.center[0]).abs() <= half && (z - o.center[2]).abs() <= half
+    })
+}
+
+fn owning_active_rift(state: &RiftState, x: i32, z: i32) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for (idx, rift) in state.rifts.iter().enumerate() {
+        if !rift.is_actively_spreading() || rift.regressing {
+            continue;
+        }
+        let dx = f64::from(x - rift.center[0]);
+        let dz = f64::from(z - rift.center[2]);
+        let edge = f64::from(rift.ring_radius) - dx.hypot(dz);
+        if best.is_none_or(|(_, be)| edge > be) {
+            best = Some((idx, edge));
+        }
+    }
+    best
 }
 
 fn pick_volcanic_berm_block(pos: [i32; 3]) -> &'static str {
+    // Keep outer wet seawall purely cooled volcanic stone (never magma_block!) so players
+    // touching frontier water beside the dam never burn on hidden magma blocks.
     match spatial_hash(pos[0], pos[1], pos[2], 0x5EA1_BA5A) % 16 {
-        0..=6 => "minecraft:obsidian",
-        7..=10 => "minecraft:basalt",
-        11..=13 => "minecraft:blackstone",
-        _ => "minecraft:magma_block",
+        0..=7 => "minecraft:obsidian",
+        8..=12 => "minecraft:basalt",
+        _ => "minecraft:blackstone",
     }
 }
 
@@ -610,10 +691,9 @@ fn classify_water_corruption(
 
 fn column_water_span(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], min_needed: usize) -> usize {
     let mut span = 0usize;
-    let is_aqua_or_berm = |id: &str| is_water_like(id) || is_volcanic_berm_block(id);
     if !level
         .block(host, pos)
-        .is_some_and(|k| is_aqua_or_berm(&k.id(host)))
+        .is_some_and(|k| is_water_like(&k.id(host)))
     {
         return 0;
     }
@@ -624,7 +704,7 @@ fn column_water_span(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], min_
         }
         let p = [pos[0], pos[1] - dy, pos[2]];
         if !level.is_loaded(host, p)
-            || !level.block(host, p).is_some_and(|k| is_aqua_or_berm(&k.id(host)))
+            || !level.block(host, p).is_some_and(|k| is_water_like(&k.id(host)))
         {
             break;
         }
@@ -639,7 +719,7 @@ fn column_water_span(host: &dyn ServerHost, level: LevelRef, pos: [i32; 3], min_
         }
         let p = [pos[0], pos[1] + dy, pos[2]];
         if !level.is_loaded(host, p)
-            || !level.block(host, p).is_some_and(|k| is_aqua_or_berm(&k.id(host)))
+            || !level.block(host, p).is_some_and(|k| is_water_like(&k.id(host)))
         {
             break;
         }
@@ -732,7 +812,7 @@ fn plug_exposed_ocean_wall_at_col(
     x: i32,
     z: i32,
 ) {
-    if near_monument_footprint(state, x, z) || best_active_rift_edge_dist(state, x, z).is_none() {
+    if in_protected_structure_footprint(state, x, z) || best_active_rift_edge_dist(state, x, z).is_none() {
         return;
     }
     let probes_y = [62, 60, 56, 52];
@@ -1023,13 +1103,73 @@ fn emit_melt_evap_fx(
     }
 }
 
+fn suppress_water_above_lava(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    state: &mut RiftState,
+    pos: [i32; 3],
+    air: mod_api::BlockState,
+) {
+    let up = [pos[0], pos[1] + 1, pos[2]];
+    if up[1] <= OVERWORLD_MAX_Y
+        && level.is_loaded(host, up)
+        && level.block(host, up).is_some_and(|k| {
+            let id = k.id(host);
+            is_water_like(&id) || is_snow_or_ice(&id)
+        })
+        && level
+            .set_block(
+                host,
+                up,
+                air,
+                BlockUpdateFlags::CLIENTS
+                    | BlockUpdateFlags::NEIGHBORS
+                    | BlockUpdateFlags::SUPPRESS_DROPS,
+            )
+            .unwrap_or(false)
+    {
+        state.queue_melt_fx(up);
+        state.dirty = true;
+        queue_adjacent_evap_water(host, level, state, up, 0.0);
+    }
+}
+
+fn queue_adjacent_evap_water(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    state: &mut RiftState,
+    pos: [i32; 3],
+    min_edge_for_frontier: f64,
+) {
+    for n in neighbors_6(pos) {
+        if n[1] < OVERWORLD_MIN_Y || n[1] > OVERWORLD_MAX_Y || !level.is_loaded(host, n) {
+            continue;
+        }
+        let allow = if min_edge_for_frontier > 0.0 {
+            best_active_rift_edge_dist(state, n[0], n[2]).is_some_and(|ne| ne > min_edge_for_frontier)
+        } else {
+            is_within_evap_basin(state, n)
+        };
+        if allow
+            && level.block(host, n).is_some_and(|nk| {
+                let nid = nk.id(host);
+                is_water_like(&nid) || is_snow_or_ice(&nid)
+            })
+        {
+            state.queue_water_evap(n);
+        }
+    }
+}
+
 fn drain_water_evaporation(host: &mut dyn ServerHost, level: LevelRef, state: &mut RiftState) {
-    let Some(air) = host.block_state_id("minecraft:air") else {
+    let Some(air) = resolve_block_cached(&mut state.block_state_cache, host, "minecraft:air") else {
         return;
     };
+    let fluid_flags =
+        BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::SUPPRESS_DROPS;
 
     let mut processed = 0usize;
-    while processed < 224 {
+    while processed < 256 {
         let Some(pos) = state.pop_water_evap() else {
             break;
         };
@@ -1070,81 +1210,33 @@ fn drain_water_evaporation(host: &mut dyn ServerHost, level: LevelRef, state: &m
                         state.queue_shore_col([pos[0], pos[2]]);
                         state.dirty = true;
                     }
-                    continue;
+                    // Queue any trapped water pockets inside the dam so puddles cannot linger.
+                    queue_adjacent_evap_water(host, level, state, pos, 0.5);
                 }
                 WaterCorruptAction::MoltenLake(lake_id) => {
                     if let Some(lake_bs) =
                         resolve_block_cached(&mut state.block_state_cache, host, lake_id)
-                        && level
-                            .set_block(
-                                host,
-                                pos,
-                                lake_bs,
-                                BlockUpdateFlags::CLIENTS
-                                    | BlockUpdateFlags::KNOWN_SHAPE
-                                    | BlockUpdateFlags::SUPPRESS_DROPS,
-                            )
-                            .unwrap_or(false)
+                        && level.set_block(host, pos, lake_bs, fluid_flags).unwrap_or(false)
                     {
-                        if lake_id != "minecraft:lava" {
+                        if lake_id == "minecraft:lava" {
+                            suppress_water_above_lava(host, level, state, pos, air);
+                        } else {
                             state.queue_melt_fx(pos);
                         }
                         state.dirty = true;
                     }
-                    for n in neighbors_6(pos) {
-                        if n[1] >= OVERWORLD_MIN_Y
-                            && n[1] <= OVERWORLD_MAX_Y
-                            && is_within_evap_basin(state, n)
-                            && level.block(host, n).is_some_and(|nk| {
-                                let nid = nk.id(host);
-                                is_water_like(&nid) || is_snow_or_ice(&nid)
-                            })
-                        {
-                            state.queue_water_evap(n);
-                        }
-                    }
+                    queue_adjacent_evap_water(host, level, state, pos, 0.0);
                 }
                 WaterCorruptAction::EvaporateAir => {
-                    if level
-                        .set_block(
-                            host,
-                            pos,
-                            air,
-                            BlockUpdateFlags::CLIENTS
-                                | BlockUpdateFlags::KNOWN_SHAPE
-                                | BlockUpdateFlags::SUPPRESS_DROPS,
-                        )
-                        .unwrap_or(false)
-                    {
+                    if level.set_block(host, pos, air, fluid_flags).unwrap_or(false) {
                         state.queue_melt_fx(pos);
                     }
                     state.dirty = true;
-                    for n in neighbors_6(pos) {
-                        if n[1] >= OVERWORLD_MIN_Y
-                            && n[1] <= OVERWORLD_MAX_Y
-                            && is_within_evap_basin(state, n)
-                            && level.block(host, n).is_some_and(|nk| {
-                                let nid = nk.id(host);
-                                is_water_like(&nid) || is_snow_or_ice(&nid)
-                            })
-                        {
-                            state.queue_water_evap(n);
-                        }
-                    }
+                    queue_adjacent_evap_water(host, level, state, pos, 0.0);
                 }
             }
         } else if is_cold {
-            if level
-                .set_block(
-                    host,
-                    pos,
-                    air,
-                    BlockUpdateFlags::CLIENTS
-                        | BlockUpdateFlags::KNOWN_SHAPE
-                        | BlockUpdateFlags::SUPPRESS_DROPS,
-                )
-                .unwrap_or(false)
-            {
+            if level.set_block(host, pos, air, fluid_flags).unwrap_or(false) {
                 state.queue_melt_fx(pos);
             }
             state.dirty = true;
@@ -1175,82 +1267,189 @@ fn drain_water_evaporation(host: &mut dyn ServerHost, level: LevelRef, state: &m
             && is_within_evap_basin(state, pos)
             && level.block_property(host, pos, "waterlogged").as_deref() == Some("true")
         {
-            let _ = host.set_block_property(pos, "waterlogged", "false");
+            let _ = host.set_block_property_with(pos, "waterlogged", "false", fluid_flags.bits());
             state.queue_melt_fx(pos);
             state.dirty = true;
         }
     }
+}
 
-    // Gentle throttled sweep over existing corrupted quart columns (no per-tick Vec clone)
-    // so lingering ponds, snow, or ice patches never survive while exposed ocean faces seal cleanly.
-    if state.tick % 4 != 0 || state.corrupted_quart_cols_list.is_empty() {
+fn self_heal_column(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    state: &mut RiftState,
+    sub_x: i32,
+    sub_z: i32,
+    surf_budget: &mut usize,
+) {
+    if !level.is_loaded(host, [sub_x, 64, sub_z]) {
         return;
     }
-    for _ in 0..2 {
-        let len = state.corrupted_quart_cols_list.len();
-        let idx = state.water_sweep_cursor % len;
-        state.water_sweep_cursor = state.water_sweep_cursor.wrapping_add(1);
-        let qc = state.corrupted_quart_cols_list[idx];
-        let sub_x = (qc[0] << 2) + ((state.tick as i32) & 3);
-        let sub_z = (qc[1] << 2) + (((state.tick >> 2) as i32) & 3);
-        if !level.is_loaded(host, [sub_x, 64, sub_z]) {
+    let regressing_here = state.rifts.iter().any(|r| {
+        r.regressing
+            && horiz_dist_sq(r.center, [sub_x, 64, sub_z])
+                <= i64::from(r.ring_radius.max(16) + 6).pow(2)
+    });
+    if regressing_here {
+        return;
+    }
+
+    let ws = host
+        .surface_heights(OVERWORLD, &[(sub_x, sub_z)], Heightmap::WorldSurface)
+        .ok()
+        .and_then(|hs| hs.first().copied().flatten());
+    let mb = host
+        .surface_heights(OVERWORLD, &[(sub_x, sub_z)], Heightmap::MotionBlockingNoLeaves)
+        .ok()
+        .and_then(|hs| hs.first().copied().flatten());
+
+    let in_structure = in_protected_structure_footprint(state, sub_x, sub_z);
+    let active_owner = owning_active_rift(state, sub_x, sub_z).and_then(|(idx, edge)| {
+        let quart_corrupt = state.is_quart_corrupted([sub_x, 64, sub_z]);
+        if edge >= 0.0 || (edge >= -2.5 && quart_corrupt) {
+            Some((idx, edge))
+        } else {
+            None
+        }
+    });
+    let in_evap = is_within_evap_basin(state, [sub_x, 64, sub_z]);
+
+    let min_scan = mb
+        .map(|g| g - SURFACE_CRUST_DEPTH)
+        .unwrap_or(40)
+        .max(BEDROCK_FLOOR_Y);
+    let max_scan = ws
+        .max(mb)
+        .map(|t| t + 2)
+        .unwrap_or(96)
+        .min(OVERWORLD_MAX_Y - 1);
+
+    let air_id = resolve_block_cached(&mut state.block_state_cache, host, "minecraft:air");
+
+    for y in (min_scan..=max_scan).rev() {
+        let p = [sub_x, y, sub_z];
+        let Some(k) = level.block(host, p) else {
+            continue;
+        };
+        let id = k.id(host);
+        if is_air_like(&id) {
             continue;
         }
-        let ws = host
-            .surface_heights(OVERWORLD, &[(sub_x, sub_z)], Heightmap::WorldSurface)
-            .ok()
-            .and_then(|hs| hs.first().copied().flatten());
-        let mb = host
-            .surface_heights(OVERWORLD, &[(sub_x, sub_z)], Heightmap::MotionBlockingNoLeaves)
-            .ok()
-            .and_then(|hs| hs.first().copied().flatten());
-
-        let mut scan_y_ranges: [Option<(i32, i32)>; 2] = [None, None];
-        if let Some(top) = ws {
-            scan_y_ranges[0] = Some(((top - 8).max(OVERWORLD_MIN_Y), (top + 1).min(OVERWORLD_MAX_Y)));
+        if in_evap
+            && (is_water_like(&id)
+                || is_snow_or_ice(&id)
+                || (!is_never_waterlogged(&id)
+                    && level.block_property(host, p, "waterlogged").as_deref() == Some("true")))
+        {
+            state.queue_water_evap(p);
+            continue;
         }
-        if let Some(ground) = mb {
-            scan_y_ranges[1] = Some((
-                (ground - 6).max(OVERWORLD_MIN_Y),
-                (ground + 4).min(OVERWORLD_MAX_Y),
-            ));
+        // Guard against stray water above lava (source or flowing) in converted columns.
+        if matches!(strip_ns(&id), "lava" | "flowing_lava")
+            && let Some(air_bs) = air_id
+        {
+            suppress_water_above_lava(host, level, state, p, air_bs);
+            continue;
         }
+        if *surf_budget > 0
+            && !in_structure
+            && let Some((rift_idx, _)) = active_owner
+            && is_must_corrupt_surface_block(&id)
+        {
+            let r = &state.rifts[rift_idx];
+            let rift_id = r.id;
+            let rift_center = r.center;
+            let rift_flavor = r.flavor;
+            let mature = r.corrupted_blocks >= 35_000 || r.age_ticks >= 5_000;
+            if apply_corruption_at(
+                host,
+                level,
+                state,
+                rift_idx,
+                rift_id,
+                rift_center,
+                rift_flavor,
+                mature,
+                p,
+                &id,
+            ) {
+                *surf_budget = surf_budget.saturating_sub(1);
+            }
+        }
+    }
 
-        for range in scan_y_ranges.into_iter().flatten() {
-            for y in range.0..=range.1 {
-                let p = [sub_x, y, sub_z];
-                let Some(k) = level.block(host, p) else {
-                    continue;
-                };
-                let id = k.id(host);
-                if is_water_like(&id)
-                    || is_snow_or_ice(&id)
-                    || (!is_never_waterlogged(&id)
-                        && level.block_property(host, p, "waterlogged").as_deref() == Some("true"))
-                {
-                    state.queue_water_evap(p);
+    if mb.is_some_and(|g| g < 62) {
+        plug_exposed_ocean_wall_at_col(host, level, state, sub_x, sub_z);
+    }
+
+    // Upgrade previously frozen shoreline berms / drained river basins outside structure walls into Lava+Obsidian.
+    if active_owner.is_some_and(|(_, edge)| edge > WATER_SEAWALL_RIM_DEPTH)
+        && !in_structure
+        && let Ok(tcs) = host.terrain_surface(OVERWORLD, &[(sub_x, sub_z)])
+        && let Some(Some(tc)) = tcs.first()
+        && let Some(w) = tc.water
+    {
+        let seabed_y = (tc.height - 1).clamp(OVERWORLD_MIN_Y + 4, OVERWORLD_MAX_Y - 4);
+        let sea_top = (w - 1).clamp(seabed_y, OVERWORLD_MAX_Y - 2);
+        if sea_top > seabed_y {
+            for y in seabed_y + 1..=sea_top {
+                if let Some(k) = level.block(host, [sub_x, y, sub_z]) {
+                    let id = k.id(host);
+                    if is_air_like(&id)
+                        || is_volcanic_berm_block(&id)
+                        || is_water_like(&id)
+                        || is_snow_or_ice(&id)
+                    {
+                        state.queue_shore_col([sub_x, sub_z]);
+                        break;
+                    }
                 }
             }
         }
+    }
+}
 
-        if mb.is_some_and(|g| g < 62) {
-            plug_exposed_ocean_wall_at_col(host, level, state, sub_x, sub_z);
+/// Continuously sweeps existing corrupted quarts AND active player surroundings so stray
+/// water pockets, berm remnants along Citadel corners, and lingering Overworld tree leaves
+/// or foliage never remain behind the advancing corruption front.
+fn self_heal_corrupted_quarts(host: &mut dyn ServerHost, level: LevelRef, state: &mut RiftState) {
+    if state.paused || state.rifts.is_empty() {
+        return;
+    }
+    let mut surf_budget = 10usize;
+
+    if !state.corrupted_quart_cols_list.is_empty() {
+        for pass in 0..4 {
+            let len = state.corrupted_quart_cols_list.len();
+            let idx = state.water_sweep_cursor % len;
+            state.water_sweep_cursor = state.water_sweep_cursor.wrapping_add(1);
+            let qc = state.corrupted_quart_cols_list[idx];
+            let sub_x = (qc[0] << 2) + (((state.tick as i32) + pass) & 3);
+            let sub_z = (qc[1] << 2) + ((((state.tick >> 2) as i32) + pass * 3) & 3);
+            self_heal_column(host, level, state, sub_x, sub_z, &mut surf_budget);
         }
-        // Upgrade previously drained ocean/river basins in older saves into Lava+Obsidian lakes.
-        if best_active_rift_edge_dist(state, sub_x, sub_z)
-            .is_some_and(|d| d > WATER_SEAWALL_RIM_DEPTH + 1.0)
-            && !near_monument_footprint(state, sub_x, sub_z)
-            && let Ok(tcs) = host.terrain_surface(OVERWORLD, &[(sub_x, sub_z)])
-            && let Some(Some(tc)) = tcs.first()
-            && let Some(w) = tc.water
-        {
-            let sea_top = (w - 1).clamp(OVERWORLD_MIN_Y + 4, OVERWORLD_MAX_Y - 2);
-            if sea_top > tc.height - 1
-                && level
-                    .block(host, [sub_x, sea_top, sub_z])
-                    .is_some_and(|k| is_air_like(&k.id(host)) || is_volcanic_berm_block(&k.id(host)))
+    }
+
+    // Also sweep near Overworld players so nearby lingering leaves or river puddles heal promptly.
+    let player_xz: Vec<[i32; 2]> = host
+        .players()
+        .server_players()
+        .into_iter()
+        .filter(|p| p.dimension(host).is_some_and(|d| d.to_string() == OVERWORLD))
+        .filter_map(|p| p.entity().position(host))
+        .map(|p| [p[0].floor() as i32, p[2].floor() as i32])
+        .collect();
+
+    for (p_idx, [px, pz]) in player_xz.into_iter().take(4).enumerate() {
+        for step in 0..3u64 {
+            let h = spatial_hash(px >> 2, (state.tick as i32) ^ (p_idx as i32), step as i32, 0x5E1F_4EA1);
+            let dx = ((h % 73) as i32) - 36;
+            let dz = (((h >> 8) % 73) as i32) - 36;
+            let sx = px + dx;
+            let sz = pz + dz;
+            if is_within_evap_basin(state, [sx, 64, sz]) || owning_active_rift(state, sx, sz).is_some()
             {
-                state.queue_shore_col([sub_x, sub_z]);
+                self_heal_column(host, level, state, sx, sz, &mut surf_budget);
             }
         }
     }
@@ -1266,12 +1465,14 @@ fn step_ocean_shores(host: &mut dyn ServerHost, level: LevelRef, state: &mut Rif
     let Some(air) = resolve_block_cached(&mut state.block_state_cache, host, "minecraft:air") else {
         return;
     };
+    let fluid_flags =
+        BlockUpdateFlags::CLIENTS | BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::SUPPRESS_DROPS;
 
-    let max_rotations = state.shore_columns.len().min(36);
+    let max_rotations = state.shore_columns.len().min(64);
     let mut converted_ops = 0usize;
     let mut rotated = 0usize;
 
-    while converted_ops < 12 && rotated < max_rotations {
+    while converted_ops < 28 && rotated < max_rotations {
         let Some(col) = state.pop_shore_col() else {
             break;
         };
@@ -1285,7 +1486,7 @@ fn step_ocean_shores(host: &mut dyn ServerHost, level: LevelRef, state: &mut Rif
             state.queue_shore_col(col);
             continue;
         }
-        if near_monument_footprint(state, col[0], col[1]) {
+        if in_protected_structure_footprint(state, col[0], col[1]) {
             state.dirty = true;
             continue;
         }
@@ -1327,25 +1528,29 @@ fn step_ocean_shores(host: &mut dyn ServerHost, level: LevelRef, state: &mut Rif
                 max_neighbor_water_y = Some(sea_top_y);
                 break;
             }
+            let n_edge = best_active_rift_edge_dist(state, nx, nz);
+            let is_external_frontier = n_edge.is_none_or(|ne| ne <= WATER_SEAWALL_RIM_DEPTH);
             for y in (seabed_y + 1..=sea_top_y).rev() {
                 if level
                     .block(host, [nx, y, nz])
                     .is_some_and(|k| is_water_like(&k.id(host)))
                 {
+                    if is_external_frontier {
+                        max_neighbor_water_y =
+                            Some(max_neighbor_water_y.map_or(y, |cur| cur.max(y)));
+                        break;
+                    }
+                    // Trapped water inside the interior zone: evaporate/drain it cleanly rather
+                    // than holding a permanent rock+water checkerboard wall beside it.
                     max_neighbor_water_y =
                         Some(max_neighbor_water_y.map_or(y, |cur| cur.max(y)));
-                    if best_active_rift_edge_dist(state, nx, nz)
-                        .is_some_and(|ne| ne > WATER_SEAWALL_RIM_DEPTH + 0.5)
-                    {
-                        state.queue_water_evap([nx, y, nz]);
-                    }
-                    break;
+                    state.queue_water_evap([nx, y, nz]);
                 }
             }
         }
 
         if let Some(wy) = max_neighbor_water_y {
-            // Still touching live uncorrupted water on a neighbor: hold solid Obsidian/Basalt dam!
+            // Still touching live uncorrupted water (or a water pocket queued for drain next tick): hold dam!
             for y in (seabed_y + 1)..=wy {
                 let p = [col[0], y, col[1]];
                 let is_open = level.block(host, p).is_some_and(|k| {
@@ -1388,17 +1593,11 @@ fn step_ocean_shores(host: &mut dyn ServerHost, level: LevelRef, state: &mut Rif
             if eligible {
                 let target_id = pick_lava_obsidian_lake_block(p, y == sea_top_y);
                 if let Some(bs) = resolve_block_cached(&mut state.block_state_cache, host, target_id)
-                    && level
-                        .set_block(
-                            host,
-                            p,
-                            bs,
-                            BlockUpdateFlags::CLIENTS
-                                | BlockUpdateFlags::KNOWN_SHAPE
-                                | BlockUpdateFlags::SUPPRESS_DROPS,
-                        )
-                        .unwrap_or(false)
+                    && level.set_block(host, p, bs, fluid_flags).unwrap_or(false)
                 {
+                    if target_id == "minecraft:lava" {
+                        suppress_water_above_lava(host, level, state, p, air);
+                    }
                     changed_any = true;
                 }
             }
@@ -1408,16 +1607,7 @@ fn step_ocean_shores(host: &mut dyn ServerHost, level: LevelRef, state: &mut Rif
             if level.block(host, p).is_some_and(|k| {
                 let id = k.id(host);
                 is_volcanic_berm_block(&id) || is_water_like(&id) || is_snow_or_ice(&id)
-            }) && level
-                .set_block(
-                    host,
-                    p,
-                    air,
-                    BlockUpdateFlags::CLIENTS
-                        | BlockUpdateFlags::KNOWN_SHAPE
-                        | BlockUpdateFlags::SUPPRESS_DROPS,
-                )
-                .unwrap_or(false)
+            }) && level.set_block(host, p, air, fluid_flags).unwrap_or(false)
             {
                 changed_any = true;
             }
@@ -1662,7 +1852,15 @@ fn apply_corruption_at(
     let was_waterlogged = check_waterlogged
         && level.block_property(host, pos, "waterlogged").as_deref() == Some("true");
     if was_waterlogged {
-        let _ = host.set_block_property(pos, "waterlogged", "false");
+        let _ = host.set_block_property_with(
+            pos,
+            "waterlogged",
+            "false",
+            (BlockUpdateFlags::CLIENTS
+                | BlockUpdateFlags::NEIGHBORS
+                | BlockUpdateFlags::SUPPRESS_DROPS)
+                .bits(),
+        );
         state.queue_water_evap(pos);
         state.queue_melt_fx(pos);
     }
@@ -1717,11 +1915,16 @@ fn apply_corruption_at(
             || short_target.ends_with("_fence")
             || short_target.ends_with("_fence_gate")
             || short_target.ends_with("_door");
-        let known_shape_solid = (!is_water_or_frozen || out.block != Some("minecraft:air"))
+        let is_fluid_or_evap = is_water_or_frozen && !quenched_berm;
+        let known_shape_solid = !is_fluid_or_evap
             && !shape_connected
             && out.above.is_none()
             && out.below.is_none();
-        let flags = if target_id == "minecraft:air" || known_shape_solid {
+        let flags = if is_fluid_or_evap {
+            BlockUpdateFlags::CLIENTS
+                | BlockUpdateFlags::NEIGHBORS
+                | BlockUpdateFlags::SUPPRESS_DROPS
+        } else if target_id == "minecraft:air" || known_shape_solid {
             BlockUpdateFlags::CLIENTS
                 | BlockUpdateFlags::KNOWN_SHAPE
                 | BlockUpdateFlags::SUPPRESS_DROPS
@@ -1733,8 +1936,21 @@ fn apply_corruption_at(
                 let _ = host.set_block_property_with(pos, k, &v, flags.bits());
             }
             changed = true;
+            if target_id == "minecraft:lava"
+                && let Some(air_bs) =
+                    resolve_block_cached(&mut state.block_state_cache, host, "minecraft:air")
+            {
+                suppress_water_above_lava(host, level, state, pos, air_bs);
+            }
             if is_water_or_frozen {
                 state.queue_melt_fx(pos);
+                queue_adjacent_evap_water(
+                    host,
+                    level,
+                    state,
+                    pos,
+                    if quenched_berm { 0.5 } else { 0.0 },
+                );
             }
             if quenched_berm {
                 state.queue_shore_col([pos[0], pos[2]]);
@@ -1806,12 +2022,17 @@ fn corrupt_surface_step(
         let mature = rift_blocks >= 35_000 || rift_age >= 5_000;
 
         if state.rifts[rift_idx].active_column.is_none() {
-            let next_col = if let Some(col) = state.pending_frontier_columns.pop_front() {
+            let mut picked_pending = None;
+            if let Some(col) = state.pending_frontier_columns.pop_front() {
                 if level.is_loaded(host, [col[0], 64, col[1]]) {
-                    Some(col)
+                    picked_pending = Some(col);
                 } else {
-                    None
+                    state.pending_frontier_columns.push_back(col);
+                    state.needs_forced_chunk_sync = true;
                 }
+            }
+            let next_col = if picked_pending.is_some() {
+                picked_pending
             } else {
                 let mut ring_r = state.rifts[rift_idx].ring_radius;
                 let mut sync_needed = state.needs_forced_chunk_sync;
@@ -1853,7 +2074,7 @@ fn corrupt_surface_step(
 
         let pos = [col[0], y, col[1]];
         if !level.is_loaded(host, pos) {
-            state.rifts[rift_idx].active_column = None;
+            // Keep `active_column` queued so `sync_forced_chunks` forces its chunk and resumes cleanly!
             state.needs_forced_chunk_sync = true;
             break;
         }
@@ -2261,11 +2482,8 @@ fn bore_deepen_stream(
 
         let pos = [col[0], y, col[1]];
         if !level.is_loaded(host, pos) {
-            if priority {
-                state.active_priority_deepen.remove(&rift_id);
-            } else {
-                state.active_deepen_columns.remove(&rift_id);
-            }
+            // Retain active deepen column while forcing its chunk so remote deep-boring never drops columns!
+            state.needs_forced_chunk_sync = true;
             break;
         }
 
@@ -2463,11 +2681,54 @@ impl Hooks for Mod {
         if let Ok(mut guard) = self.items.lock() {
             *guard = Some(item_pal);
         }
+
+        let cache = Arc::clone(&self.client_boss);
+        let anim_tx = r
+            .payload_handlers()
+            .registrar("1")
+            .optional()
+            .play_to_client_typed::<boss_model::BossAnimPacket>(
+                PayloadId(boss_model::BOSS_PAYLOAD_ID.to_owned()),
+                move |pkt, _| {
+                    if let Ok(mut guard) = cache.try_lock()
+                        && let Ok(id) = u32::try_from(pkt.entity_id)
+                    {
+                        guard.states.insert(id, pkt);
+                    }
+                    Ok(())
+                },
+            );
+        if let Ok(mut guard) = self.boss_anim_payload.lock() {
+            *guard = Some(anim_tx);
+        }
+    }
+
+    fn register_runtime_sprites(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterRuntimeSpritesEvent<'_>,
+    ) {
+        boss_model::register_sprites(event.sprites);
+    }
+
+    fn register_layer_definitions(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterLayerDefinitionsEvent<'_>,
+    ) {
+        event.layers.push((
+            boss_model::BOSS_LAYER_ID.to_owned(),
+            boss_model::create_body_layer(),
+        ));
     }
 
     fn server_started(&self, host: &mut dyn ServerHost, _event: &mut ServerStartedEvent) {
+        let ow = host.level(OVERWORLD);
         if let Ok(mut state) = self.state.try_lock() {
             ensure_world_initialized(host, &mut state);
+            if let Some(level) = ow {
+                sync_forced_chunks(host, level, &mut state);
+            }
         }
     }
 
@@ -2682,6 +2943,24 @@ impl Hooks for Mod {
         Flow::Continue
     }
 
+    fn entity_join_level(
+        &self,
+        host: &mut dyn ServerHost,
+        event: &mut EntityJoinLevelEvent<'_>,
+    ) -> Flow {
+        if event.dimension == OVERWORLD && mobs::is_nether_allied_kind(event.kind) {
+            if let Some(ent) = host.entity(event.entity) {
+                let _ = ent.add_tag(host, "rift_bleed:nether_ally");
+            }
+            if let Ok(mut state) = self.state.try_lock() {
+                state.known_nether_mobs.insert(event.entity);
+            } else if let Ok(mut q) = self.queues.lock() {
+                q.pending_nether_joins.push(event.entity);
+            }
+        }
+        Flow::Continue
+    }
+
     fn living_change_target(&self, host: &dyn Host, event: &mut LivingChangeTargetEvent<'_>) -> Flow {
         mobs::handle_living_change_target(host, event);
         Flow::Continue
@@ -2692,12 +2971,36 @@ impl Hooks for Mod {
         _level: &mut dyn LevelRandomHost,
         event: &mut LivingIncomingDamageEvent<'_>,
     ) -> Flow {
-        if let Ok(state) = self.state.try_lock()
-            && mobs::should_cancel_incoming_damage(&state, event)
-        {
-            return Flow::Cancel;
+        if let Ok(state) = self.state.try_lock() {
+            if let Ok(vid) = u32::try_from(event.entity)
+                && state
+                    .active_boss_states
+                    .get(&vid)
+                    .is_some_and(|b| b.roar_ticks > 0)
+            {
+                return Flow::Cancel;
+            }
+            if mobs::should_cancel_incoming_damage(&state, event) {
+                return Flow::Cancel;
+            }
         }
         Flow::Continue
+    }
+
+    fn entity_size(&self, host: &dyn Host, event: &mut EntitySizeEvent<'_>) {
+        if let Some(kind) = event.entity.kind(host)
+            && strip_ns(&kind.id(host)) == "piglin_brute"
+            && event
+                .entity
+                .tags(host)
+                .is_some_and(|ts| boss::is_hoglin_sovereign_tags(&ts))
+        {
+            *event.size = [
+                boss::BOSS_HITBOX_WIDTH,
+                boss::BOSS_HITBOX_HEIGHT,
+                boss::BOSS_EYE_HEIGHT,
+            ];
+        }
     }
 
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
@@ -2981,16 +3284,24 @@ impl Hooks for Mod {
         let HostSide::Server(server) = host else {
             return;
         };
-        if event.level.dimension_id() == NETHER {
-            if let Ok(mut state) = self.state.try_lock()
-                && state.pending_nether_fob.is_some()
-            {
-                ensure_world_initialized(server, &mut state);
-                nether_fob::tick_nether_dimension(server, event.level, &mut state);
-            }
-            return;
-        }
         if event.level.dimension_id() != OVERWORLD {
+            if let Ok(mut state) = self.state.try_lock() {
+                ensure_world_initialized(server, &mut state);
+                if event.level.dimension_id() == NETHER && state.pending_nether_fob.is_some() {
+                    nether_fob::tick_nether_dimension(server, event.level, &mut state);
+                }
+                // Keep Overworld `/forceload` chunks anchored even when every player is in
+                // the Nether or the End so Overworld corruption spreads non-stop across dimensions!
+                if !state.paused
+                    && state.has_uncontained()
+                    && (state.core_chunks.is_empty()
+                        || state.frontier_chunks.is_empty()
+                        || state.needs_forced_chunk_sync)
+                    && let Some(ow) = server.level(OVERWORLD)
+                {
+                    sync_forced_chunks(server, ow, &mut state);
+                }
+            }
             return;
         }
 
@@ -3008,6 +3319,7 @@ impl Hooks for Mod {
             for wp in q.pending_water_evap {
                 state.queue_water_evap(wp);
             }
+            state.known_nether_mobs.extend(q.pending_nether_joins);
             (q.pending_bucket_evap, q.pending_deaths)
         } else {
             (Vec::new(), Vec::new())
@@ -3025,6 +3337,7 @@ impl Hooks for Mod {
         evaluate_rift_containment(server, event.level, &mut state, false);
         drain_bucket_evaporations(server, event.level, &mut state, bucket_evap, pal.as_ref());
         drain_water_evaporation(server, event.level, &mut state);
+        self_heal_corrupted_quarts(server, event.level, &mut state);
         step_ocean_shores(server, event.level, &mut state);
 
         if state.tick % 4 == 0 || state.needs_forced_chunk_sync {
@@ -3037,6 +3350,18 @@ impl Hooks for Mod {
         }
         emit_melt_evap_fx(server, event.level, &mut state, pal.as_ref());
         mobs::tick_mobs(server, event.level, &mut state, pal.as_ref());
+        let anim_payload = self
+            .boss_anim_payload
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        boss::tick_bosses(
+            server,
+            event.level,
+            &mut state,
+            pal.as_ref(),
+            anim_payload.as_ref(),
+        );
         let same_tick_deaths = self
             .queues
             .lock()
@@ -3061,6 +3386,9 @@ impl Hooks for Mod {
         if let Ok(mut atmo) = self.atmo.try_lock() {
             *atmo = ClientAtmosphere::default();
         }
+        if let Ok(mut boss_r) = self.client_boss.try_lock() {
+            boss_r.reset_world();
+        }
     }
 
     fn client_level_unload(
@@ -3071,6 +3399,20 @@ impl Hooks for Mod {
         if let Ok(mut atmo) = self.atmo.try_lock() {
             *atmo = ClientAtmosphere::default();
         }
+        if let Ok(mut boss_r) = self.client_boss.try_lock() {
+            boss_r.reset_world();
+        }
+    }
+
+    fn render_living_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut RenderLivingPreEvent<'_>,
+    ) -> Flow {
+        if let Ok(mut boss_r) = self.client_boss.try_lock() {
+            boss_model::handle_render_living_pre(&mut boss_r, host, event);
+        }
+        Flow::Continue
     }
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
@@ -3089,6 +3431,12 @@ impl Hooks for Mod {
     fn render_fog(&self, _host: &dyn ClientHost, event: &mut RenderFogEvent<'_>) {
         if let Ok(atmo) = self.atmo.try_lock() {
             atmosphere::apply_render_fog(&atmo, event);
+        }
+    }
+
+    fn render_level_stage(&self, _host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        if let Ok(atmo) = self.atmo.try_lock() {
+            atmosphere::apply_render_level_stage(&atmo, event);
         }
     }
 
@@ -3278,6 +3626,70 @@ mod tests {
             assert!(
                 core.contains(&chunk) || frontier.contains(&chunk),
                 "expected active rift cursor chunk {chunk:?} to be forced"
+            );
+        }
+    }
+
+    #[test]
+    fn seawall_berm_is_cool_stone_citadel_corners_unblocked_and_leaves_always_healed() {
+        for x in -20..20 {
+            for z in -20..20 {
+                let b = pick_volcanic_berm_block([x, 62, z]);
+                assert_ne!(
+                    b, "minecraft:magma_block",
+                    "wet frontier berm must never place burning magma_block beside water"
+                );
+                assert!(is_volcanic_berm_block(b));
+            }
+        }
+
+        // Citadel interior octagon & cardinal approach stairs stay protected, while diagonal corner
+        // rivers outside the octagon (`[30, 30]`) remain eligible for lava-moat shore upgrades.
+        let mut st = RiftState::new();
+        st.citadels.push([0, 64, 0]);
+        assert!(in_protected_structure_footprint(&st, 0, 0));
+        assert!(in_protected_structure_footprint(&st, 17, 17));
+        assert!(in_protected_structure_footprint(&st, 0, 30));
+        assert!(!in_protected_structure_footprint(&st, 30, 30));
+        assert!(!in_protected_structure_footprint(&st, -28, 28));
+
+        // Underground outposts must not shield surface rivers or canopies above them.
+        st.outposts.push(crate::types::OutpostSite {
+            center: [200, -30, 200],
+            kind: crate::types::OutpostKind::HoglinMineshaft,
+            flavor: NetherFlavor::CrimsonForest,
+        });
+        assert!(!in_protected_structure_footprint(&st, 200, 200));
+
+        // Lingering leaves, logs, water, and grass must be caught by self-heal while stone/dirt
+        // remnants and Nether blocks stay untouched.
+        for blk in [
+            "minecraft:oak_leaves",
+            "minecraft:dark_oak_leaves",
+            "minecraft:pale_oak_leaves",
+            "minecraft:azalea_leaves",
+            "minecraft:oak_log",
+            "minecraft:grass_block",
+            "minecraft:water",
+            "minecraft:snow",
+        ] {
+            assert!(
+                is_must_corrupt_surface_block(blk),
+                "{blk} should always be swept by self-heal patrol"
+            );
+        }
+        for safe in [
+            "minecraft:netherrack",
+            "minecraft:crimson_nylium",
+            "minecraft:stone",
+            "minecraft:dirt",
+            "minecraft:coarse_dirt",
+            "minecraft:ancient_debris",
+            "minecraft:bedrock",
+        ] {
+            assert!(
+                !is_must_corrupt_surface_block(safe),
+                "{safe} must not be overwritten by self-heal patrol"
             );
         }
     }

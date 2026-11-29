@@ -16,11 +16,40 @@ pub struct ItemPalette {
     pub gold_ingot: ItemKey,
     pub iron_block: ItemKey,
     pub iron_ingot: ItemKey,
+    pub raw_iron: ItemKey,
+    pub raw_gold: ItemKey,
+    pub coal: ItemKey,
     pub coal_block: ItemKey,
     pub enchanted_golden_apple: ItemKey,
     pub golden_apple: ItemKey,
     pub golden_carrot: ItemKey,
     pub cooked_porkchop: ItemKey,
+    pub porkchop: ItemKey,
+    pub wheat: ItemKey,
+    pub wheat_seeds: ItemKey,
+    pub bread: ItemKey,
+    pub carrot: ItemKey,
+    pub potato: ItemKey,
+    pub leather: ItemKey,
+    pub bone: ItemKey,
+    pub saddle: ItemKey,
+    pub lead: ItemKey,
+    pub name_tag: ItemKey,
+    pub iron_sword: ItemKey,
+    pub iron_axe: ItemKey,
+    pub golden_axe: ItemKey,
+    pub diamond_sword: ItemKey,
+    pub iron_pickaxe: ItemKey,
+    pub golden_pickaxe: ItemKey,
+    pub flint_and_steel: ItemKey,
+    pub tnt: ItemKey,
+    pub emerald: ItemKey,
+    pub nether_wart: ItemKey,
+    pub crossbow: ItemKey,
+    pub arrow: ItemKey,
+    pub shield: ItemKey,
+    pub iron_chestplate: ItemKey,
+    pub golden_chestplate: ItemKey,
     pub blaze_rod: ItemKey,
     pub magma_cream: ItemKey,
     pub ender_pearl: ItemKey,
@@ -46,11 +75,40 @@ impl ItemPalette {
             gold_ingot: r.item_key("minecraft:gold_ingot"),
             iron_block: r.item_key("minecraft:iron_block"),
             iron_ingot: r.item_key("minecraft:iron_ingot"),
+            raw_iron: r.item_key("minecraft:raw_iron"),
+            raw_gold: r.item_key("minecraft:raw_gold"),
+            coal: r.item_key("minecraft:coal"),
             coal_block: r.item_key("minecraft:coal_block"),
             enchanted_golden_apple: r.item_key("minecraft:enchanted_golden_apple"),
             golden_apple: r.item_key("minecraft:golden_apple"),
             golden_carrot: r.item_key("minecraft:golden_carrot"),
             cooked_porkchop: r.item_key("minecraft:cooked_porkchop"),
+            porkchop: r.item_key("minecraft:porkchop"),
+            wheat: r.item_key("minecraft:wheat"),
+            wheat_seeds: r.item_key("minecraft:wheat_seeds"),
+            bread: r.item_key("minecraft:bread"),
+            carrot: r.item_key("minecraft:carrot"),
+            potato: r.item_key("minecraft:potato"),
+            leather: r.item_key("minecraft:leather"),
+            bone: r.item_key("minecraft:bone"),
+            saddle: r.item_key("minecraft:saddle"),
+            lead: r.item_key("minecraft:lead"),
+            name_tag: r.item_key("minecraft:name_tag"),
+            iron_sword: r.item_key("minecraft:iron_sword"),
+            iron_axe: r.item_key("minecraft:iron_axe"),
+            golden_axe: r.item_key("minecraft:golden_axe"),
+            diamond_sword: r.item_key("minecraft:diamond_sword"),
+            iron_pickaxe: r.item_key("minecraft:iron_pickaxe"),
+            golden_pickaxe: r.item_key("minecraft:golden_pickaxe"),
+            flint_and_steel: r.item_key("minecraft:flint_and_steel"),
+            tnt: r.item_key("minecraft:tnt"),
+            emerald: r.item_key("minecraft:emerald"),
+            nether_wart: r.item_key("minecraft:nether_wart"),
+            crossbow: r.item_key("minecraft:crossbow"),
+            arrow: r.item_key("minecraft:arrow"),
+            shield: r.item_key("minecraft:shield"),
+            iron_chestplate: r.item_key("minecraft:iron_chestplate"),
+            golden_chestplate: r.item_key("minecraft:golden_chestplate"),
             blaze_rod: r.item_key("minecraft:blaze_rod"),
             magma_cream: r.item_key("minecraft:magma_cream"),
             ender_pearl: r.item_key("minecraft:ender_pearl"),
@@ -130,8 +188,17 @@ pub fn classify_structure_chest_in_dim(
         let dz_abs = (pos[2] - o.center[2]).abs();
         let cheb = dx_abs.max(dz_abs);
         let dy = pos[1] - o.center[1];
-        if cheb <= 28 && dy.abs() <= 32 {
-            let is_vault = dy >= 6 || (dx_abs <= 4 && (13..=17).contains(&dz_abs));
+        if cheb <= 30 && dy.abs() <= 32 {
+            for (off, expect_vault, _, _) in crate::outposts::outpost_chest_specs(o.kind) {
+                if pos == [o.center[0] + off[0], o.center[1] + off[1], o.center[2] + off[2]] {
+                    return Some(if *expect_vault {
+                        ChestLootTier::OutpostVault(o.kind)
+                    } else {
+                        ChestLootTier::OutpostSupply(o.kind)
+                    });
+                }
+            }
+            let is_vault = dy >= 7;
             return Some(if is_vault {
                 ChestLootTier::OutpostVault(o.kind)
             } else {
@@ -208,95 +275,332 @@ pub fn enrich_container_loot(
             push_stack(event.drops, items.blaze_rod, r(20, 2, 5));
         }
         ChestLootTier::OutpostVault(OutpostKind::HoglinVillage) => {
-            push_stack(event.drops, items.netherite_scrap, r(0, 2, 4));
-            push_stack(event.drops, items.gold_block, r(4, 2, 3));
-            push_stack(event.drops, items.diamond, r(8, 3, 6));
-            push_stack(event.drops, items.golden_apple, r(12, 2, 4));
-            push_stack(event.drops, items.cooked_porkchop, r(16, 12, 24));
+            // Farmstead Hayloft / Smokehouse Reserve: generous food & modest stolen metal, no high-end vault gear.
+            event.drops.clear();
+            push_stack(event.drops, items.cooked_porkchop, r(0, 14, 24));
+            push_stack(event.drops, items.golden_carrot, r(4, 6, 12));
+            push_stack(event.drops, items.bread, r(8, 8, 16));
+            push_stack(event.drops, items.iron_ingot, r(12, 4, 8));
+            push_stack(event.drops, items.gold_ingot, r(16, 4, 8));
+            push_stack(event.drops, items.leather, r(20, 8, 14));
+            push_stack(
+                event.drops,
+                if h % 2 == 0 { items.saddle } else { items.name_tag },
+                1,
+            );
         }
         ChestLootTier::OutpostSupply(OutpostKind::HoglinVillage) => {
-            push_stack(event.drops, items.cooked_porkchop, r(0, 10, 18));
-            push_stack(event.drops, items.gold_ingot, r(4, 6, 12));
-            push_stack(event.drops, items.golden_carrot, r(8, 8, 16));
-            push_stack(event.drops, items.spectral_arrow, r(12, 16, 24));
-            push_stack(event.drops, items.experience_bottle, r(16, 6, 12));
+            // Hoglin pens & crop sheds: raw pork, wheat, seeds, carrots, potatoes, bones & leads.
+            event.drops.clear();
+            push_stack(event.drops, items.porkchop, r(0, 12, 22));
+            push_stack(event.drops, items.cooked_porkchop, r(4, 6, 12));
+            push_stack(event.drops, items.wheat, r(8, 14, 24));
+            push_stack(event.drops, items.wheat_seeds, r(12, 10, 20));
+            push_stack(event.drops, items.carrot, r(16, 8, 16));
+            push_stack(event.drops, items.potato, r(20, 6, 14));
+            push_stack(event.drops, items.leather, r(24, 6, 12));
+            push_stack(event.drops, items.bone, r(28, 6, 12));
+            if h % 3 == 0 {
+                push_stack(event.drops, items.lead, r(32, 1, 2));
+            }
         }
         ChestLootTier::OutpostVault(OutpostKind::InfernalFoundry) => {
+            // Slag-Forge Foreman Vault: strong smelting treasure, smithing gear, and scrap/debris.
+            event.drops.clear();
             push_stack(event.drops, items.netherite_scrap, r(0, 2, 4));
-            push_stack(event.drops, items.ancient_debris, r(4, 1, 3));
+            push_stack(event.drops, items.ancient_debris, r(4, 1, 2));
             if h % 2 == 0 {
                 push_stack(event.drops, items.upgrade_template, 1);
             }
             push_stack(event.drops, items.iron_block, r(8, 2, 5));
             push_stack(event.drops, items.gold_block, r(12, 1, 3));
-            push_stack(event.drops, items.diamond, r(16, 4, 7));
+            push_stack(event.drops, items.diamond, r(16, 4, 8));
+            push_stack(
+                event.drops,
+                if h % 3 == 0 { items.diamond_sword } else { items.iron_axe },
+                1,
+            );
+            push_stack(event.drops, items.golden_apple, r(20, 1, 2));
         }
         ChestLootTier::OutpostSupply(OutpostKind::InfernalFoundry) => {
-            push_stack(event.drops, items.iron_ingot, r(0, 14, 28));
-            push_stack(event.drops, items.coal_block, r(4, 3, 6));
-            push_stack(event.drops, items.blaze_rod, r(8, 5, 10));
-            push_stack(event.drops, items.magma_cream, r(12, 5, 10));
-            push_stack(event.drops, items.obsidian, r(16, 6, 12));
+            event.drops.clear();
+            push_stack(event.drops, items.raw_iron, r(0, 12, 22));
+            push_stack(event.drops, items.raw_gold, r(4, 6, 14));
+            push_stack(event.drops, items.iron_ingot, r(8, 12, 24));
+            push_stack(event.drops, items.coal_block, r(12, 3, 6));
+            push_stack(event.drops, items.blaze_rod, r(16, 4, 9));
+            push_stack(event.drops, items.magma_cream, r(20, 4, 8));
+            push_stack(event.drops, items.obsidian, r(24, 6, 12));
         }
         ChestLootTier::OutpostVault(OutpostKind::SiegeWatchtower) => {
-            push_stack(event.drops, items.netherite_scrap, r(0, 2, 3));
-            push_stack(event.drops, items.diamond_block, 1);
-            push_stack(event.drops, items.golden_apple, r(4, 2, 4));
-            push_stack(event.drops, items.ender_pearl, r(8, 5, 10));
-            push_stack(event.drops, items.spectral_arrow, r(12, 20, 32));
-            push_stack(event.drops, items.experience_bottle, r(16, 8, 16));
+            // Warband Barracks Keep Vault: solid frontline weapons, armor & munitions, modest valuables.
+            event.drops.clear();
+            push_stack(
+                event.drops,
+                if h % 2 == 0 { items.iron_sword } else { items.crossbow },
+                1,
+            );
+            push_stack(
+                event.drops,
+                if h % 2 == 0 {
+                    items.iron_chestplate
+                } else {
+                    items.golden_chestplate
+                },
+                1,
+            );
+            push_stack(event.drops, items.shield, 1);
+            push_stack(event.drops, items.spectral_arrow, r(0, 16, 28));
+            push_stack(event.drops, items.golden_apple, r(4, 1, 2));
+            push_stack(event.drops, items.iron_ingot, r(8, 8, 14));
+            push_stack(event.drops, items.gold_ingot, r(12, 6, 12));
+            push_stack(event.drops, items.experience_bottle, r(16, 6, 12));
         }
         ChestLootTier::OutpostSupply(OutpostKind::SiegeWatchtower) => {
-            push_stack(event.drops, items.gold_ingot, r(0, 8, 14));
-            push_stack(event.drops, items.iron_ingot, r(4, 10, 18));
-            push_stack(event.drops, items.fire_charge, r(8, 8, 14));
-            push_stack(event.drops, items.cooked_porkchop, r(12, 8, 14));
+            // Barracks Mess & Bunk Footlockers: rations, arrows, leather & iron scraps.
+            event.drops.clear();
+            push_stack(event.drops, items.cooked_porkchop, r(0, 6, 12));
+            push_stack(event.drops, items.bread, r(4, 6, 12));
+            push_stack(event.drops, items.arrow, r(8, 16, 28));
+            push_stack(event.drops, items.iron_ingot, r(12, 4, 9));
+            push_stack(event.drops, items.gold_ingot, r(16, 4, 8));
+            push_stack(event.drops, items.coal, r(20, 8, 16));
+            push_stack(event.drops, items.leather, r(24, 4, 8));
         }
         ChestLootTier::OutpostVault(OutpostKind::BoneCatacomb) => {
+            event.drops.clear();
             push_stack(event.drops, items.ancient_debris, r(0, 1, 2));
-            push_stack(event.drops, items.diamond, r(4, 4, 8));
-            push_stack(event.drops, items.ghast_tear, r(8, 3, 6));
+            push_stack(event.drops, items.diamond, r(4, 3, 6));
+            push_stack(event.drops, items.ghast_tear, r(8, 2, 5));
             push_stack(event.drops, items.crying_obsidian, r(12, 4, 8));
-            push_stack(event.drops, items.experience_bottle, r(16, 10, 18));
+            push_stack(event.drops, items.bone, r(16, 12, 24));
+            push_stack(event.drops, items.experience_bottle, r(20, 8, 16));
             if h % 3 == 0 {
                 push_stack(event.drops, items.totem_of_undying, 1);
             }
         }
         ChestLootTier::OutpostSupply(OutpostKind::BoneCatacomb) => {
-            push_stack(event.drops, items.crying_obsidian, r(0, 2, 5));
-            push_stack(event.drops, items.blaze_rod, r(4, 4, 8));
-            push_stack(event.drops, items.spectral_arrow, r(8, 12, 24));
-            push_stack(event.drops, items.experience_bottle, r(12, 6, 12));
+            event.drops.clear();
+            push_stack(event.drops, items.bone, r(0, 12, 22));
+            push_stack(event.drops, items.coal, r(4, 8, 16));
+            push_stack(event.drops, items.crying_obsidian, r(8, 2, 5));
+            push_stack(event.drops, items.blaze_rod, r(12, 3, 7));
+            push_stack(event.drops, items.spectral_arrow, r(16, 12, 22));
+            push_stack(event.drops, items.experience_bottle, r(20, 5, 10));
         }
         ChestLootTier::OutpostVault(OutpostKind::ArenaPit) => {
-            push_stack(event.drops, items.netherite_ingot, 1);
-            push_stack(event.drops, items.diamond_block, r(0, 1, 2));
-            push_stack(event.drops, items.golden_apple, r(4, 3, 5));
-            push_stack(event.drops, items.gold_block, r(8, 2, 4));
-            push_stack(event.drops, items.experience_bottle, r(12, 8, 16));
+            // Fighting Pit Grandstand Vault: champion gladiator prizes and combat gear.
+            event.drops.clear();
+            push_stack(event.drops, items.diamond_block, 1);
+            push_stack(event.drops, items.diamond, r(0, 4, 7));
+            push_stack(event.drops, items.netherite_scrap, r(4, 2, 4));
+            push_stack(event.drops, items.gold_block, r(8, 2, 3));
+            push_stack(event.drops, items.golden_apple, r(12, 2, 4));
+            if h % 2 == 0 {
+                push_stack(event.drops, items.diamond_sword, 1);
+            }
+            push_stack(event.drops, items.experience_bottle, r(16, 10, 18));
         }
         ChestLootTier::OutpostSupply(OutpostKind::ArenaPit) => {
-            push_stack(event.drops, items.cooked_porkchop, r(0, 10, 20));
-            push_stack(event.drops, items.iron_block, r(4, 1, 2));
-            push_stack(event.drops, items.gold_ingot, r(8, 8, 16));
-            push_stack(event.drops, items.spectral_arrow, r(12, 16, 28));
-        }
-        ChestLootTier::OutpostVault(OutpostKind::AlchemistSpire) => {
-            push_stack(event.drops, items.upgrade_template, 1);
-            push_stack(event.drops, items.netherite_scrap, r(0, 2, 4));
-            push_stack(event.drops, items.ghast_tear, r(4, 4, 8));
-            push_stack(event.drops, items.ender_pearl, r(8, 6, 12));
-            push_stack(event.drops, items.experience_bottle, r(12, 12, 20));
-            if h % 2 == 0 {
-                push_stack(event.drops, items.enchanted_golden_apple, 1);
+            event.drops.clear();
+            push_stack(event.drops, items.cooked_porkchop, r(0, 10, 18));
+            push_stack(event.drops, items.golden_carrot, r(4, 6, 12));
+            push_stack(event.drops, items.iron_ingot, r(8, 8, 16));
+            push_stack(event.drops, items.gold_ingot, r(12, 8, 16));
+            push_stack(event.drops, items.spectral_arrow, r(16, 16, 28));
+            push_stack(
+                event.drops,
+                if h % 2 == 0 { items.golden_axe } else { items.iron_sword },
+                1,
+            );
+            if h % 2 == 1 {
+                push_stack(event.drops, items.shield, 1);
             }
         }
+        ChestLootTier::OutpostVault(OutpostKind::AlchemistSpire) => {
+            // Plundered War-Treasury High Vault: top-tier Piglin hoard treasure!
+            event.drops.clear();
+            push_stack(event.drops, items.netherite_ingot, r(0, 1, 2));
+            push_stack(event.drops, items.ancient_debris, r(4, 3, 5));
+            push_stack(event.drops, items.upgrade_template, 1);
+            push_stack(event.drops, items.diamond_block, r(8, 1, 2));
+            push_stack(event.drops, items.gold_block, r(12, 3, 5));
+            push_stack(
+                event.drops,
+                if h % 2 == 0 {
+                    items.enchanted_golden_apple
+                } else {
+                    items.golden_apple
+                },
+                if h % 2 == 0 { 1 } else { r(16, 3, 5) },
+            );
+            if h % 2 == 0 {
+                push_stack(event.drops, items.totem_of_undying, 1);
+            }
+            push_stack(event.drops, items.experience_bottle, r(20, 14, 24));
+        }
         ChestLootTier::OutpostSupply(OutpostKind::AlchemistSpire) => {
-            push_stack(event.drops, items.blaze_rod, r(0, 6, 12));
-            push_stack(event.drops, items.magma_cream, r(4, 6, 12));
-            push_stack(event.drops, items.ender_pearl, r(8, 4, 8));
-            push_stack(event.drops, items.obsidian, r(12, 6, 12));
-            push_stack(event.drops, items.golden_carrot, r(16, 8, 16));
+            // Treasury Courtyard Crate Yards: rich plundered metals & gems.
+            event.drops.clear();
+            push_stack(event.drops, items.gold_ingot, r(0, 14, 24));
+            push_stack(event.drops, items.iron_block, r(4, 2, 4));
+            push_stack(event.drops, items.raw_gold, r(8, 10, 18));
+            push_stack(event.drops, items.diamond, r(12, 3, 6));
+            push_stack(event.drops, items.netherite_scrap, r(16, 2, 3));
+            push_stack(event.drops, items.golden_apple, r(20, 1, 3));
+            push_stack(event.drops, items.ender_pearl, r(24, 4, 8));
+            push_stack(event.drops, items.obsidian, r(28, 6, 12));
+        }
+        ChestLootTier::OutpostVault(OutpostKind::HoglinMineshaft) => {
+            // Underground Hoglin Strip-Mine Sorting & Deep Vein Vaults.
+            event.drops.clear();
+            push_stack(
+                event.drops,
+                if h % 2 == 0 {
+                    items.iron_pickaxe
+                } else {
+                    items.golden_pickaxe
+                },
+                1,
+            );
+            push_stack(event.drops, items.raw_gold, r(0, 12, 22));
+            push_stack(event.drops, items.raw_iron, r(4, 14, 24));
+            push_stack(event.drops, items.diamond, r(8, 3, 6));
+            if h % 2 == 0 {
+                push_stack(event.drops, items.ancient_debris, r(12, 1, 2));
+            }
+            push_stack(event.drops, items.netherite_scrap, r(16, 1, 3));
+            push_stack(event.drops, items.emerald, r(20, 4, 8));
+            push_stack(event.drops, items.tnt, r(24, 3, 6));
+        }
+        ChestLootTier::OutpostSupply(OutpostKind::HoglinMineshaft) => {
+            event.drops.clear();
+            push_stack(event.drops, items.raw_iron, r(0, 10, 20));
+            push_stack(event.drops, items.raw_gold, r(4, 6, 14));
+            push_stack(event.drops, items.coal, r(8, 14, 26));
+            push_stack(event.drops, items.iron_ingot, r(12, 5, 11));
+            push_stack(event.drops, items.tnt, r(16, 2, 4));
+            push_stack(event.drops, items.cooked_porkchop, r(20, 6, 12));
+        }
+        ChestLootTier::OutpostVault(OutpostKind::SunkenBurrowVault) => {
+            // Subterranean Sow Nest Hoard: buried gold, emeralds, diamonds & choice feed.
+            event.drops.clear();
+            push_stack(event.drops, items.gold_block, r(0, 1, 2));
+            push_stack(event.drops, items.emerald, r(4, 5, 10));
+            push_stack(event.drops, items.diamond, r(8, 2, 4));
+            push_stack(event.drops, items.golden_carrot, r(12, 10, 18));
+            push_stack(event.drops, items.golden_apple, r(16, 1, 2));
+            push_stack(event.drops, items.cooked_porkchop, r(20, 14, 22));
+            push_stack(event.drops, items.saddle, 1);
+        }
+        ChestLootTier::OutpostSupply(OutpostKind::SunkenBurrowVault) => {
+            event.drops.clear();
+            push_stack(event.drops, items.porkchop, r(0, 10, 18));
+            push_stack(event.drops, items.cooked_porkchop, r(4, 8, 14));
+            push_stack(event.drops, items.nether_wart, r(8, 8, 16));
+            push_stack(event.drops, items.carrot, r(12, 8, 16));
+            push_stack(event.drops, items.bone, r(16, 8, 16));
+            push_stack(event.drops, items.leather, r(20, 6, 12));
+        }
+        ChestLootTier::OutpostVault(OutpostKind::SubterraneanMagmaCistern) => {
+            // Deep Geothermal Siphon Engine Vault: rich deep-strata smelting treasure.
+            event.drops.clear();
+            push_stack(event.drops, items.netherite_scrap, r(0, 2, 4));
+            push_stack(event.drops, items.ancient_debris, r(4, 1, 2));
+            push_stack(event.drops, items.diamond, r(8, 4, 7));
+            push_stack(event.drops, items.iron_block, r(12, 2, 4));
+            push_stack(event.drops, items.gold_block, r(16, 1, 2));
+            push_stack(event.drops, items.blaze_rod, r(20, 6, 10));
+            push_stack(event.drops, items.golden_apple, r(24, 1, 3));
+        }
+        ChestLootTier::OutpostSupply(OutpostKind::SubterraneanMagmaCistern) => {
+            event.drops.clear();
+            push_stack(event.drops, items.blaze_rod, r(0, 4, 9));
+            push_stack(event.drops, items.magma_cream, r(4, 5, 10));
+            push_stack(event.drops, items.obsidian, r(8, 6, 14));
+            push_stack(event.drops, items.fire_charge, r(12, 6, 12));
+            push_stack(event.drops, items.coal_block, r(16, 2, 4));
+            push_stack(event.drops, items.raw_iron, r(20, 8, 16));
+        }
+        ChestLootTier::OutpostVault(OutpostKind::PlunderCaravan) => {
+            // Plunder Wagon Strongbox: stolen village coin, weapons & traveling loot.
+            event.drops.clear();
+            push_stack(event.drops, items.gold_ingot, r(0, 10, 18));
+            push_stack(event.drops, items.iron_block, r(4, 1, 2));
+            push_stack(event.drops, items.emerald, r(8, 5, 10));
+            push_stack(
+                event.drops,
+                if h % 2 == 0 {
+                    items.crossbow
+                } else {
+                    items.iron_sword
+                },
+                1,
+            );
+            push_stack(event.drops, items.diamond, r(12, 2, 4));
+            push_stack(event.drops, items.golden_apple, r(16, 1, 2));
+            push_stack(event.drops, items.saddle, 1);
+        }
+        ChestLootTier::OutpostSupply(OutpostKind::PlunderCaravan) => {
+            event.drops.clear();
+            push_stack(event.drops, items.bread, r(0, 8, 14));
+            push_stack(event.drops, items.wheat, r(4, 10, 18));
+            push_stack(event.drops, items.cooked_porkchop, r(8, 8, 14));
+            push_stack(event.drops, items.leather, r(12, 6, 12));
+            push_stack(event.drops, items.iron_ingot, r(16, 5, 10));
+            push_stack(event.drops, items.arrow, r(20, 14, 24));
+            push_stack(event.drops, items.emerald, r(24, 2, 5));
+        }
+        ChestLootTier::OutpostVault(OutpostKind::SteppedNetherZiggurat) => {
+            // High-Value Tusk-Horned Ziggurat Sanctum Vault.
+            event.drops.clear();
+            push_stack(event.drops, items.netherite_scrap, r(0, 3, 5));
+            push_stack(event.drops, items.ancient_debris, r(4, 2, 4));
+            push_stack(event.drops, items.diamond_block, 1);
+            push_stack(event.drops, items.gold_block, r(8, 2, 4));
+            push_stack(
+                event.drops,
+                if h % 3 == 0 {
+                    items.enchanted_golden_apple
+                } else {
+                    items.golden_apple
+                },
+                if h % 3 == 0 { 1 } else { r(12, 2, 4) },
+            );
+            if h % 2 == 0 {
+                push_stack(event.drops, items.totem_of_undying, 1);
+            }
+            push_stack(event.drops, items.experience_bottle, r(16, 12, 20));
+        }
+        ChestLootTier::OutpostSupply(OutpostKind::SteppedNetherZiggurat) => {
+            event.drops.clear();
+            push_stack(event.drops, items.gold_ingot, r(0, 12, 20));
+            push_stack(event.drops, items.crying_obsidian, r(4, 4, 8));
+            push_stack(event.drops, items.bone, r(8, 10, 18));
+            push_stack(event.drops, items.spectral_arrow, r(12, 16, 28));
+            push_stack(event.drops, items.diamond, r(16, 2, 5));
+            push_stack(event.drops, items.experience_bottle, r(20, 8, 14));
+        }
+        ChestLootTier::OutpostVault(OutpostKind::TuskSiegeDam) => {
+            // Siege Engineer Safe: heavy explosives, iron & combat hardware.
+            event.drops.clear();
+            push_stack(event.drops, items.iron_block, r(0, 2, 3));
+            push_stack(event.drops, items.tnt, r(4, 4, 8));
+            push_stack(event.drops, items.crossbow, 1);
+            push_stack(event.drops, items.iron_axe, 1);
+            push_stack(event.drops, items.netherite_scrap, r(8, 1, 3));
+            push_stack(event.drops, items.diamond, r(12, 3, 6));
+            push_stack(event.drops, items.golden_apple, r(16, 1, 2));
+            push_stack(event.drops, items.spectral_arrow, r(20, 16, 24));
+        }
+        ChestLootTier::OutpostSupply(OutpostKind::TuskSiegeDam) => {
+            event.drops.clear();
+            push_stack(event.drops, items.tnt, r(0, 2, 5));
+            push_stack(event.drops, items.flint_and_steel, 1);
+            push_stack(event.drops, items.coal, r(4, 10, 18));
+            push_stack(event.drops, items.iron_ingot, r(8, 8, 16));
+            push_stack(event.drops, items.fire_charge, r(12, 6, 12));
+            push_stack(event.drops, items.arrow, r(16, 16, 28));
         }
         ChestLootTier::NetherFobVault => {
             push_stack(event.drops, items.netherite_ingot, 1);
@@ -357,27 +661,17 @@ mod tests {
             Some(ChestLootTier::CitadelReserve)
         );
         assert_eq!(
-            classify_structure_chest(&st, [258, 71, 115]),
+            classify_structure_chest(&st, [242, 79, 81]),
             Some(ChestLootTier::OutpostVault(OutpostKind::HoglinVillage))
         );
         assert_eq!(
-            classify_structure_chest(&st, [276, 71, 102]),
+            classify_structure_chest(&st, [275, 79, 86]),
             Some(ChestLootTier::OutpostSupply(OutpostKind::HoglinVillage))
         );
         assert_eq!(classify_structure_chest(&st, [0, 64, 0]), None);
 
-        // Verify every chest placed across all six OutpostKind archetypes resolves cleanly.
-        for (i, kind) in [
-            OutpostKind::HoglinVillage,
-            OutpostKind::InfernalFoundry,
-            OutpostKind::SiegeWatchtower,
-            OutpostKind::BoneCatacomb,
-            OutpostKind::ArenaPit,
-            OutpostKind::AlchemistSpire,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        // Verify every chest placed across all 12 OutpostKind archetypes resolves cleanly.
+        for (i, kind) in OutpostKind::ALL.into_iter().enumerate() {
             let center = [600 + (i as i32) * 120, 70, 600];
             let mut single = RiftState::new();
             single.outposts.push(OutpostSite {

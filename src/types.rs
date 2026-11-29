@@ -141,7 +141,8 @@ pub struct BastionSite {
     pub flavor: NetherFlavor,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum OutpostKind {
     HoglinVillage = 0,
     InfernalFoundry = 1,
@@ -149,9 +150,30 @@ pub enum OutpostKind {
     BoneCatacomb = 3,
     ArenaPit = 4,
     AlchemistSpire = 5,
+    HoglinMineshaft = 6,
+    SunkenBurrowVault = 7,
+    SubterraneanMagmaCistern = 8,
+    PlunderCaravan = 9,
+    SteppedNetherZiggurat = 10,
+    TuskSiegeDam = 11,
 }
 
 impl OutpostKind {
+    pub const ALL: [OutpostKind; 12] = [
+        Self::HoglinVillage,
+        Self::InfernalFoundry,
+        Self::SiegeWatchtower,
+        Self::BoneCatacomb,
+        Self::ArenaPit,
+        Self::AlchemistSpire,
+        Self::HoglinMineshaft,
+        Self::SunkenBurrowVault,
+        Self::SubterraneanMagmaCistern,
+        Self::PlunderCaravan,
+        Self::SteppedNetherZiggurat,
+        Self::TuskSiegeDam,
+    ];
+
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::InfernalFoundry,
@@ -159,6 +181,12 @@ impl OutpostKind {
             3 => Self::BoneCatacomb,
             4 => Self::ArenaPit,
             5 => Self::AlchemistSpire,
+            6 => Self::HoglinMineshaft,
+            7 => Self::SunkenBurrowVault,
+            8 => Self::SubterraneanMagmaCistern,
+            9 => Self::PlunderCaravan,
+            10 => Self::SteppedNetherZiggurat,
+            11 => Self::TuskSiegeDam,
             _ => Self::HoglinVillage,
         }
     }
@@ -167,14 +195,34 @@ impl OutpostKind {
         self as u8
     }
 
+    pub fn is_underground(self) -> bool {
+        matches!(
+            self,
+            Self::HoglinMineshaft | Self::SunkenBurrowVault | Self::SubterraneanMagmaCistern
+        )
+    }
+
+    pub fn is_high_value(self) -> bool {
+        matches!(
+            self,
+            Self::AlchemistSpire | Self::SteppedNetherZiggurat | Self::ArenaPit
+        )
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::HoglinVillage => "Hoglin War-Kraal",
-            Self::InfernalFoundry => "Hellforge Foundry",
-            Self::SiegeWatchtower => "Mordor Siege Garrison",
-            Self::BoneCatacomb => "Soul Necropolis",
-            Self::ArenaPit => "Magma War-Arena",
-            Self::AlchemistSpire => "Warped Arcane Citadel",
+            Self::HoglinVillage => "Pillaged Hoglin Farmstead",
+            Self::InfernalFoundry => "Scavenged Slag-Forge",
+            Self::SiegeWatchtower => "Warband Barracks & Keep",
+            Self::BoneCatacomb => "Trophy Ossuary & Mounds",
+            Self::ArenaPit => "Brute Fighting Pit",
+            Self::AlchemistSpire => "Plundered War-Treasury",
+            Self::HoglinMineshaft => "Hoglin Strip-Mine",
+            Self::SunkenBurrowVault => "Underground Hoglin Burrow",
+            Self::SubterraneanMagmaCistern => "Deep Geothermal Siphon",
+            Self::PlunderCaravan => "Hoglin Supply Caravan",
+            Self::SteppedNetherZiggurat => "Tusk-Horned Ziggurat Vault",
+            Self::TuskSiegeDam => "Timber-and-Slag Siege Works",
         }
     }
 }

@@ -96,8 +96,10 @@ pub struct RiftState {
     pub known_nether_mobs: HashSet<u32>,
     /// Tracks Magma Cubes that already received their melee attack goal.
     pub magma_melee_ready: HashSet<u32>,
-    /// Tracks living Sovereign/Citadel Wither entity IDs for friendly-fire ceasefire checks.
-    pub known_withers: HashSet<u32>,
+    /// Tracks living Sovereign entity IDs (Hoglin Sovereign or legacy Wither) for friendly-fire ceasefire checks.
+    pub known_sovereigns: HashSet<u32>,
+    /// Per-entity server boss phase, cooldowns, animation & BossBar runtime state (rebuilt as live entities load).
+    pub active_boss_states: HashMap<u32, crate::boss::BossRuntime>,
     /// Tracks allied Citadel/Outpost garrison entity IDs (`rift_bleed:nether_ally`).
     pub citadel_guards: HashSet<u32>,
     /// Tracks Piglins/Brutes/Hoglins already stabilized with `IsImmuneToZombification: 1b`
@@ -183,7 +185,8 @@ impl RiftState {
             nether_touched_mobs: HashSet::new(),
             known_nether_mobs: HashSet::new(),
             magma_melee_ready: HashSet::new(),
-            known_withers: HashSet::new(),
+            known_sovereigns: HashSet::new(),
+            active_boss_states: HashMap::new(),
             citadel_guards: HashSet::new(),
             zombification_immune_mobs: HashSet::new(),
             block_state_cache: HashMap::new(),

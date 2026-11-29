@@ -6,21 +6,20 @@ use crate::types::{
     spatial_hash, strip_ns,
 };
 use mod_api::{
-    BlockEdit, BlockRun, BlockState, BlockUpdateFlags, Compound, EquipmentSlot, GoalSpec,
-    Heightmap, Identifier, ItemStack, LevelRef, MobFilter, ServerHost, SoundSource, Tag, Text,
+    BlockEdit, BlockRun, BlockState, BlockUpdateFlags, Compound, EquipmentSlot, Heightmap,
+    Identifier, ItemStack, LevelRef, ServerHost, SoundSource, Tag, Text,
 };
 use std::collections::HashSet;
 
 const CITADEL_CHECK_INTERVAL_TICKS: u64 = 80;
 /// Citadel only emerges once corruption is truly massive AND
 /// at least 2 Bastions have spawned on the outskirts.
-pub const MIN_BLOCKS_FOR_CITADEL: u64 = 450_000;
-pub const MIN_RING_RADIUS_FOR_CITADEL: i32 = 105;
+pub const MIN_BLOCKS_FOR_CITADEL: u64 = 440_000;
+pub const MIN_RING_RADIUS_FOR_CITADEL: i32 = 115;
 pub const MIN_DEEPEN_RADIUS_FOR_CITADEL: i32 = 30;
 pub const MIN_BASTIONS_FOR_CITADEL: u32 = 2;
-/// Players within 42 blocks are right inside the 57x57 footprint; wait until they
-/// step outside 42 blocks so walls never entomb anyone alive.
-const MIN_PLAYER_DIST_FOR_CITADEL: i64 = 42;
+/// Players within 64 blocks stay clear while the colossal Citadel emerges.
+const MIN_PLAYER_DIST_FOR_CITADEL: i64 = 64;
 const CITADEL_FOOTPRINT_HALF: i32 = 27;
 
 pub fn wasteland_eligible_for_citadel(rift: &RiftSource, wasteland: ConnectedWasteland) -> bool {
@@ -193,7 +192,7 @@ fn process_pending_citadel(host: &mut dyn ServerHost, level: LevelRef, state: &m
     state.dirty = true;
 
     let msg = format!(
-        "[Rift Bleed] An Obsidian Breach Citadel has erupted around Rift #{} at ({}, {}, {}) — the Wither Sovereign awaits!",
+        "[Rift Bleed] An Obsidian Breach Citadel has erupted around Rift #{} at ({}, {}, {}) — the Hoglin Sovereign awaits!",
         pending.rift_id, pending.center[0], floor_y, pending.center[2]
     );
     for player in host.players().server_players() {
@@ -207,7 +206,15 @@ fn process_pending_citadel(host: &mut dyn ServerHost, level: LevelRef, state: &m
             {
                 let _ = level.play_sound(
                     host,
-                    "minecraft:entity.wither.spawn",
+                    "minecraft:entity.hoglin.angry",
+                    ppos,
+                    SoundSource::Hostile,
+                    0.85,
+                    0.62,
+                );
+                let _ = level.play_sound(
+                    host,
+                    "minecraft:entity.ravager.roar",
                     ppos,
                     SoundSource::Hostile,
                     0.55,
@@ -846,11 +853,23 @@ fn build_citadel_and_awaken_boss(
     // Add exposed Ancient Debris + Vault Loot Chests inside the two primary Spire vaults.
     place_citadel_vault_rewards(host, ow, center, floor_y);
 
-    // Ensure full biome tint across the Citadel footprint.
+    // Ensure full biome tint across the Citadel footprint, and enqueue non-octagon
+    // perimeter/corner columns so trees, foliage, or river berm strips along the walls convert cleanly.
     for x in ((center[0] - 32)..=(center[0] + 32)).step_by(4) {
         for z in ((center[2] - 32)..=(center[2] + 32)).step_by(4) {
             if state.mark_quart_corrupted([x, floor_y, z]) {
                 paint_biome_column(ow, host, x, z, flavor);
+            }
+            let qx = (x >> 2) << 2;
+            let qz = (z >> 2) << 2;
+            for sx in qx..qx + 4 {
+                for sz in qz..qz + 4 {
+                    let dx = sx - center[0];
+                    let dz = sz - center[2];
+                    if !in_citadel_octagon(dx, dz) && state.pending_frontier_columns.len() < 4096 {
+                        state.pending_frontier_columns.push_back([sx, sz]);
+                    }
+                }
             }
         }
     }
@@ -945,6 +964,9 @@ fn spawn_citadel_garrison_and_wither(
         if is_piglin_or_hoglin(kind) {
             nbt.insert("IsImmuneToZombification".into(), Tag::Byte(1));
             nbt.insert("TimeInOverworld".into(), Tag::Int(0));
+            if strip_ns(kind) == "hoglin" {
+                nbt.insert("CannotBeHunted".into(), Tag::Byte(1));
+            }
         }
         let pos = [
             f64::from(center[0] + dx) + 0.5,
@@ -980,51 +1002,9 @@ fn spawn_citadel_garrison_and_wither(
         }
     }
 
-    // Spawn the Wither Sovereign hovering inside the central Citadel arena,
+    // Spawn the Giant Hoglin Sovereign inside the central Citadel arena,
     // locking its AI target goals exclusively onto Players so it never hunts its own Nether guards.
-    let mut wither_nbt = Compound::new();
-    wither_nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
-    wither_nbt.insert("Invul".into(), Tag::Int(140));
-    let spawn_pos = [
-        f64::from(center[0]) + 0.5,
-        f64::from((floor_y + 10).min(OVERWORLD_MAX_Y - 12)),
-        f64::from(center[2]) + 0.5,
-    ];
-    let boss_id = host.summon(OVERWORLD, "minecraft:wither", spawn_pos, wither_nbt)?;
-    state.known_nether_mobs.insert(boss_id);
-    state.known_withers.insert(boss_id);
-
-    let mut boss_uuid = None;
-    if let Some(ent) = host.entity(boss_id) {
-        let _ = ent.add_tag(host, "rift_bleed:sovereign");
-        let _ = ent.add_tag(host, "rift_bleed:nether_ally");
-        let _ = ent.add_tag(host, &format!("rift_bleed:rift_{rift_id}"));
-        let _ = ent.set_custom_name(host, Some(Text::literal(format!("Rift #{rift_id} Sovereign"))));
-        boss_uuid = ent.uuid(host);
-        if let Some(mob) = host.mob(ent) {
-            let _ = mob.restrict_to(
-                host,
-                [
-                    center[0],
-                    (floor_y + 10).min(OVERWORLD_MAX_Y - 12),
-                    center[2],
-                ],
-                26,
-            );
-            let _ = mob.remove_target_goal(host, "nearest_target");
-            let _ = mob.remove_target_goal(host, "hurt_by_target");
-            let _ = mob.add_target_goal(
-                host,
-                2,
-                &GoalSpec::NearestTarget {
-                    prey: MobFilter::Player,
-                    must_see: false,
-                    must_reach: false,
-                    interval: 10,
-                },
-            );
-        }
-    }
+    let boss_uuid = crate::boss::spawn_hoglin_sovereign(host, state, rift_id, center, floor_y);
     let _ = ow;
     boss_uuid
 }

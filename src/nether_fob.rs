@@ -949,6 +949,9 @@ fn spawn_fob_garrison(
         nbt.insert("PersistenceRequired".into(), Tag::Byte(1));
         if is_piglin_or_hoglin(mob_kind) {
             nbt.insert("IsImmuneToZombification".into(), Tag::Byte(1));
+            if strip_ns(mob_kind) == "hoglin" {
+                nbt.insert("CannotBeHunted".into(), Tag::Byte(1));
+            }
         }
         let pos = [
             f64::from(cx + dx) + 0.5,
@@ -957,10 +960,8 @@ fn spawn_fob_garrison(
         ];
         if let Some(eid) = host.summon(NETHER, mob_kind, pos, nbt) {
             state.known_nether_mobs.insert(eid);
-            state.citadel_guards.insert(eid);
             if let Some(ent) = host.entity(eid) {
                 let _ = ent.add_tag(host, "rift_bleed:nether_ally");
-                let _ = ent.add_tag(host, "rift_bleed:citadel_guard");
             }
             if let Some(title) = captain_title
                 && let Some(ent) = host.entity(eid)

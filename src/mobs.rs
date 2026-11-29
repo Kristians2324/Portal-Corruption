@@ -358,6 +358,11 @@ pub fn is_nether_predator(kind: &str) -> bool {
     )
 }
 
+/// True for every Nether invasion creature, mount, or Sovereign that belongs to the unified Nether faction.
+pub fn is_nether_allied_kind(kind: &str) -> bool {
+    is_nether_predator(kind) || matches!(strip_ns(kind), "strider" | "wither")
+}
+
 /// True for Overworld hostiles and golems that immediately rally to fight Nether invaders on sight.
 pub fn is_overworld_defender_mob(kind: &str) -> bool {
     matches!(
@@ -622,10 +627,9 @@ fn process_predator_hunting_and_buffs(
     let mut fire_buffs: Vec<EntityRef> = Vec::new();
     let mut immunize_mobs: Vec<u32> = Vec::new();
     let mut touched_buffs: Vec<(EntityRef, [f64; 3])> = Vec::new();
-    let mut withers: Vec<(EntityRef, u32, [f64; 3])> = Vec::new();
 
     state.known_nether_mobs.clear();
-    state.known_withers.clear();
+    state.known_sovereigns.clear();
     state.citadel_guards.clear();
     for (ent, id, kind, pos) in entities {
         let bp = [
@@ -634,7 +638,8 @@ fn process_predator_hunting_and_buffs(
             pos[2].floor() as i32,
         ];
 
-        if strip_ns(kind) == "wither" {
+        let short = strip_ns(kind);
+        if short == "wither" {
             let is_sovereign = ent
                 .tags(host)
                 .is_some_and(|ts| ts.iter().any(|t| t == "rift_bleed:sovereign"))
@@ -644,8 +649,44 @@ fn process_predator_hunting_and_buffs(
                     .any(|c| horiz_dist_sq(*c, bp) <= 56 * 56);
             if is_sovereign {
                 state.known_nether_mobs.insert(*id);
-                state.known_withers.insert(*id);
-                withers.push((*ent, *id, *pos));
+                state.known_sovereigns.insert(*id);
+            }
+            continue;
+        }
+
+        if short == "piglin_brute"
+            && ent
+                .tags(host)
+                .is_some_and(|ts| crate::boss::is_hoglin_sovereign_tags(&ts))
+        {
+            state.known_nether_mobs.insert(*id);
+            state.known_sovereigns.insert(*id);
+            if let Some(mob) = host.mob(*ent) {
+                if let Some(goals) = mob.target_goals(host)
+                    && (goals.iter().any(|g| g.id == "hurt_by_target")
+                        || !goals.iter().any(|g| g.id == "nearest_target"))
+                {
+                    let _ = mob.remove_target_goal(host, "nearest_target");
+                    let _ = mob.remove_target_goal(host, "hurt_by_target");
+                    let _ = mob.add_target_goal(
+                        host,
+                        2,
+                        &GoalSpec::NearestTarget {
+                            prey: MobFilter::Player,
+                            must_see: false,
+                            must_reach: false,
+                            interval: 10,
+                        },
+                    );
+                }
+                if let Some(tgt) = mob.target(host)
+                    && tgt
+                        .entity()
+                        .kind(host)
+                        .is_some_and(|k| is_nether_predator(&k.id(host)))
+                {
+                    let _ = mob.set_target(host, None);
+                }
             }
             continue;
         }
@@ -653,8 +694,7 @@ fn process_predator_hunting_and_buffs(
         if is_nether_predator(kind) {
             state.known_nether_mobs.insert(*id);
             if ent.tags(host).is_some_and(|ts| {
-                ts.iter()
-                    .any(|t| t == "rift_bleed:nether_ally" || t == "rift_bleed:citadel_guard")
+                ts.iter().any(|t| t == "rift_bleed:citadel_guard")
             }) {
                 state.citadel_guards.insert(*id);
             }
@@ -736,121 +776,25 @@ fn process_predator_hunting_and_buffs(
         apply_mob_effects(host, ent, 20 * 600, 20 * 600);
     }
 
-    // Ensure Sovereign Withers target only Players, stay tethered inside their Citadel
-    // (never flying away from the portal), and keep allied guards off each other / Wither.
-    for (w_ent, _, w_pos) in withers {
-        let owning_citadel = w_ent
-            .tags(host)
-            .and_then(|ts| {
-                ts.iter()
-                    .find_map(|t| t.strip_prefix("rift_bleed:rift_")?.parse::<u64>().ok())
-            })
-            .and_then(|rid| {
-                state.rifts.iter().find(|r| r.id == rid).and_then(|r| {
-                    state
-                        .citadels
-                        .iter()
-                        .copied()
-                        .min_by_key(|c| horiz_dist_sq(*c, r.center))
-                        .filter(|c| horiz_dist_sq(*c, r.center) <= 16 * 16)
-                        .or(Some(r.center))
-                })
-            })
-            .or_else(|| {
-                let wb = [w_pos[0] as i32, w_pos[1] as i32, w_pos[2] as i32];
-                state
-                    .citadels
-                    .iter()
-                    .copied()
-                    .min_by_key(|c| horiz_dist_sq(*c, wb))
-                    .filter(|c| horiz_dist_sq(*c, wb) <= 120 * 120)
-            });
-
-        if let Some(mob) = host.mob(w_ent) {
-            if let Some(goals) = mob.target_goals(host) {
-                let needs_fix = goals.iter().any(|g| g.id == "hurt_by_target")
-                    || !goals.iter().any(|g| g.id == "nearest_target");
-                if needs_fix {
-                    let _ = mob.remove_target_goal(host, "nearest_target");
-                    let _ = mob.remove_target_goal(host, "hurt_by_target");
-                    let _ = mob.add_target_goal(
-                        host,
-                        2,
-                        &GoalSpec::NearestTarget {
-                            prey: MobFilter::Player,
-                            must_see: false,
-                            must_reach: false,
-                            interval: 10,
-                        },
-                    );
-                }
-            }
-            if let Some(tgt) = mob.target(host)
-                && tgt
-                    .entity()
-                    .kind(host)
-                    .is_some_and(|k| is_nether_predator(&k.id(host)))
-            {
-                let _ = mob.set_target(host, None);
-            }
-
-            if let Some(c) = owning_citadel {
-                let anchor_i = [c[0], (c[1] + 10).clamp(OVERWORLD_MIN_Y + 8, OVERWORLD_MAX_Y - 12), c[2]];
-                let _ = mob.restrict_to(host, anchor_i, 26);
-
-                let anchor = [
-                    f64::from(anchor_i[0]) + 0.5,
-                    f64::from(anchor_i[1]),
-                    f64::from(anchor_i[2]) + 0.5,
-                ];
-                let dx = w_pos[0] - anchor[0];
-                let dy = w_pos[1] - f64::from(c[1]);
-                let dz = w_pos[2] - anchor[2];
-                let hd2 = dx * dx + dz * dz;
-                if hd2 > 40.0 * 40.0 || dy > 36.0 || dy < -10.0 {
-                    let _ = w_ent.set_velocity(host, [0.0, 0.0, 0.0]);
-                    let _ = w_ent.teleport_to(host, anchor, None);
-                    if let Some(pal) = particles {
-                        let _ = level.send_particles(
-                            host,
-                            &ParticleOptions::simple(pal.smoke),
-                            None,
-                            anchor,
-                            [1.2, 1.0, 1.2],
-                            0.04,
-                            24,
-                        );
-                    }
-                } else if hd2 > 28.0 * 28.0 || dy > 28.0 || dy < -4.0 {
-                    let vdy = w_pos[1] - anchor[1];
-                    let dist = (hd2 + vdy * vdy).sqrt().max(1.0);
-                    let _ = w_ent.set_velocity(
-                        host,
-                        [
-                            (-dx / dist) * 0.48,
-                            (-vdy / dist) * 0.36,
-                            (-dz / dist) * 0.48,
-                        ],
-                    );
-                    let _ = mob.move_to(host, anchor, 1.35);
-                }
-            }
-        }
-    }
-
+    // Enforce universal Nether alliance: immediately clear any active or brain attack target
+    // on ANY Overworld Nether mob (structure garrisons, Bastion troops, Zoglins, Piglins,
+    // Wither Skeletons, Blazes, Hoglins, etc.) if it somehow pointed at another Nether ally.
     for (hunter_ent, _, _) in &hunters {
-        if state.citadel_guards.contains(&hunter_ent.id())
-            && let Some(mob) = host.mob(*hunter_ent)
+        if let Some(mob) = host.mob(*hunter_ent)
             && let Some(tgt) = mob.target(host)
         {
             let tgt_id = tgt.entity().id();
-            let tgt_wither = tgt
-                .entity()
-                .kind(host)
-                .is_some_and(|k| strip_ns(&k.id(host)) == "wither");
-            if tgt_wither || state.citadel_guards.contains(&tgt_id) {
+            let tgt_is_allied_nether = state.known_sovereigns.contains(&tgt_id)
+                || state.known_nether_mobs.contains(&tgt_id)
+                || state.citadel_guards.contains(&tgt_id)
+                || tgt
+                    .entity()
+                    .kind(host)
+                    .is_some_and(|k| is_nether_allied_kind(&k.id(host)));
+            if tgt_is_allied_nether {
                 let _ = mob.set_target(host, None);
                 let _ = mob.set_brain_target(host, None);
+                let _ = mob.set_aggressive(host, false);
             }
         }
     }
@@ -972,8 +916,8 @@ fn process_predator_hunting_and_buffs(
     }
 }
 
-/// Stops the Citadel Wither Sovereign and allied Nether guards from targeting
-/// or infighting with one another.
+/// Stops all Nether invasion mobs, structure garrisons, Bastion troops, and Sovereigns
+/// from ever targeting or infighting with one another.
 pub fn handle_living_change_target(host: &dyn Host, event: &mut LivingChangeTargetEvent<'_>) {
     let Some(target) = *event.new_target else {
         return;
@@ -985,29 +929,32 @@ pub fn handle_living_change_target(host: &dyn Host, event: &mut LivingChangeTarg
         return;
     };
 
-    let mob_short = strip_ns(&mob_kind);
-    let tgt_short = strip_ns(&tgt_kind);
-    let mob_nether = is_nether_predator(&mob_kind) || mob_short == "strider";
-    let tgt_nether = is_nether_predator(&tgt_kind) || tgt_short == "strider";
+    let mob_nether = is_nether_allied_kind(&mob_kind);
+    let tgt_nether = is_nether_allied_kind(&tgt_kind);
+    if !mob_nether || !tgt_nether {
+        return;
+    }
 
-    if (mob_short == "wither" && tgt_nether) || (mob_nether && tgt_short == "wither") {
+    let in_overworld = host
+        .level(OVERWORLD)
+        .is_some_and(|ow| event.mob.entity().level(host) == Some(ow));
+    if in_overworld {
         *event.new_target = None;
         return;
     }
 
-    if mob_nether && tgt_nether {
-        let mob_ally = event
-            .mob
-            .entity()
-            .tags(host)
-            .is_some_and(|ts| ts.iter().any(|t| t == "rift_bleed:nether_ally"));
-        let tgt_ally = target
-            .entity()
-            .tags(host)
-            .is_some_and(|ts| ts.iter().any(|t| t == "rift_bleed:nether_ally"));
-        if mob_ally && tgt_ally {
-            *event.new_target = None;
-        }
+    let mob_tags = event.mob.entity().tags(host).unwrap_or_default();
+    let tgt_tags = target.entity().tags(host).unwrap_or_default();
+    let has_ally_tag = |ts: &[String]| {
+        ts.iter().any(|t| {
+            t == "rift_bleed:nether_ally"
+                || t == "rift_bleed:citadel_guard"
+                || t == "rift_bleed:sovereign"
+                || t == "rift_bleed:hoglin_sovereign"
+        })
+    };
+    if has_ally_tag(&mob_tags) || has_ally_tag(&tgt_tags) {
+        *event.new_target = None;
     }
 }
 
@@ -1020,37 +967,29 @@ pub fn should_cancel_damage_pair(
     direct: Option<u32>,
 ) -> bool {
     let victim_short = strip_ns(victim_kind);
-    let victim_is_nether = is_nether_predator(victim_kind) || victim_short == "strider";
-    let victim_is_wither = victim_short == "wither";
+    let victim_is_sovereign =
+        victim_short == "wither" || victim_id.is_some_and(|id| state.known_sovereigns.contains(&id));
+    let victim_is_nether = !victim_is_sovereign
+        && (is_nether_allied_kind(victim_kind)
+            || victim_id.is_some_and(|id| {
+                state.known_nether_mobs.contains(&id) || state.citadel_guards.contains(&id)
+            }));
 
-    if victim_is_nether {
-        if matches!(strip_ns(damage_type), "wither" | "wither_skull") {
-            return true;
-        }
-        if causing.is_some_and(|id| state.known_withers.contains(&id))
-            || direct.is_some_and(|id| state.known_withers.contains(&id))
-        {
-            return true;
-        }
-        if victim_id.is_some_and(|vid| state.citadel_guards.contains(&vid))
-            && (causing.is_some_and(|cid| state.citadel_guards.contains(&cid))
-                || direct.is_some_and(|did| state.citadel_guards.contains(&did)))
-        {
-            return true;
-        }
+    if !victim_is_nether && !victim_is_sovereign {
+        return false;
     }
 
-    if victim_is_wither
-        && (causing
-            .is_some_and(|id| state.known_nether_mobs.contains(&id) || state.citadel_guards.contains(&id))
-            || direct.is_some_and(|id| {
-                state.known_nether_mobs.contains(&id) || state.citadel_guards.contains(&id)
-            }))
-    {
+    if victim_is_nether && matches!(strip_ns(damage_type), "wither" | "wither_skull") {
         return true;
     }
 
-    false
+    let is_allied_attacker = |id: u32| {
+        state.known_sovereigns.contains(&id)
+            || state.citadel_guards.contains(&id)
+            || state.known_nether_mobs.contains(&id)
+    };
+
+    causing.is_some_and(is_allied_attacker) || direct.is_some_and(is_allied_attacker)
 }
 
 /// Cancels all friendly-fire damage (including Wither skull splash, wither status
@@ -1233,6 +1172,15 @@ fn corrupt_kill_patch(
                 }
                 if out.is_corrupt && state.mark_quart_corrupted(pos) {
                     paint_biome_column(level, host, px, pz, flavor);
+                    let qx = (px >> 2) << 2;
+                    let qz = (pz >> 2) << 2;
+                    for sx in qx..qx + 4 {
+                        for sz in qz..qz + 4 {
+                            if state.pending_frontier_columns.len() < 4096 {
+                                state.pending_frontier_columns.push_back([sx, sz]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1345,6 +1293,9 @@ pub fn apply_living_death(
     if is_piglin_or_hoglin(target_kind) {
         nbt.insert("IsImmuneToZombification".into(), Tag::Byte(1));
         nbt.insert("TimeInOverworld".into(), Tag::Int(0));
+        if strip_ns(target_kind) == "hoglin" {
+            nbt.insert("CannotBeHunted".into(), Tag::Byte(1));
+        }
     }
 
     if let Some(new_id) = host.summon(OVERWORLD, target_kind, pos, nbt) {
@@ -1353,6 +1304,7 @@ pub fn apply_living_death(
             state.zombification_immune_mobs.insert(new_id);
         }
         if let Some(new_ent) = host.entity(new_id) {
+            let _ = new_ent.add_tag(host, "rift_bleed:nether_ally");
             apply_mob_effects(host, new_ent, 20 * 180, 20 * 120);
         }
     }
@@ -1535,9 +1487,19 @@ fn process_hoglin_edge_spreading(
                                 BlockUpdateFlags::CLIENTS | BlockUpdateFlags::SUPPRESS_DROPS,
                             );
                         }
-                        state.pending_frontier_columns.push_back([p[0], p[2]]);
                         if state.mark_quart_corrupted(p) {
                             paint_biome_column(level, host, p[0], p[2], NetherFlavor::CrimsonForest);
+                            let qx = (p[0] >> 2) << 2;
+                            let qz = (p[2] >> 2) << 2;
+                            for sx in qx..qx + 4 {
+                                for sz in qz..qz + 4 {
+                                    if state.pending_frontier_columns.len() < 4096 {
+                                        state.pending_frontier_columns.push_back([sx, sz]);
+                                    }
+                                }
+                            }
+                        } else if state.pending_frontier_columns.len() < 4096 {
+                            state.pending_frontier_columns.push_back([p[0], p[2]]);
                         }
                         break;
                     }
@@ -1940,9 +1902,15 @@ fn process_supplemental_spawns(
             if is_piglin_or_hoglin(mob_kind) {
                 nbt.insert("IsImmuneToZombification".into(), Tag::Byte(1));
                 nbt.insert("TimeInOverworld".into(), Tag::Int(0));
+                if strip_ns(mob_kind) == "hoglin" {
+                    nbt.insert("CannotBeHunted".into(), Tag::Byte(1));
+                }
             }
             if let Some(id) = host.summon(OVERWORLD, mob_kind, spawn_pos, nbt) {
                 state.known_nether_mobs.insert(id);
+                if let Some(ent) = host.entity(id) {
+                    let _ = ent.add_tag(host, "rift_bleed:nether_ally");
+                }
                 spawned_any = true;
             }
         }
@@ -2464,20 +2432,21 @@ mod tests {
     }
 
     #[test]
-    fn citadel_wither_and_nether_guards_never_friendly_fire() {
+    fn citadel_sovereign_and_nether_guards_never_friendly_fire() {
         let mut st = RiftState::new();
-        st.known_withers.insert(100);
+        st.known_sovereigns.insert(100);
+        st.known_sovereigns.insert(101);
         st.known_nether_mobs.insert(201);
         st.citadel_guards.insert(201);
         st.citadel_guards.insert(202);
 
-        // Wither hitting a Hoglin or Piglin Brute Captain must cancel.
+        // Sovereign (Hoglin Brute or Wither) hitting a Hoglin or Piglin Brute Captain must cancel.
         assert!(should_cancel_damage_pair(
             &st,
             Some(201),
             "minecraft:hoglin",
-            "minecraft:explosion.player",
-            Some(100),
+            "minecraft:mob_attack",
+            Some(101),
             None,
         ));
         assert!(should_cancel_damage_pair(
@@ -2488,7 +2457,15 @@ mod tests {
             Some(100),
             None,
         ));
-        // Captain hitting Wither must cancel.
+        // Captain hitting Hoglin Sovereign or Wither must cancel.
+        assert!(should_cancel_damage_pair(
+            &st,
+            Some(101),
+            "minecraft:piglin_brute",
+            "minecraft:mob_attack",
+            Some(201),
+            Some(201),
+        ));
         assert!(should_cancel_damage_pair(
             &st,
             Some(100),
@@ -2497,7 +2474,10 @@ mod tests {
             Some(201),
             Some(201),
         ));
-        // Allied Hoglins & Captains never hurt each other.
+        // Allied Hoglins, Outpost/Bastion troops, and wild Nether mobs never hurt each other!
+        st.known_nether_mobs.insert(301); // e.g. wild Zoglin
+        st.known_nether_mobs.insert(302); // e.g. Outpost Wither Skeleton
+        st.known_nether_mobs.insert(303); // e.g. Bastion Piglin
         assert!(should_cancel_damage_pair(
             &st,
             Some(202),
@@ -2506,11 +2486,44 @@ mod tests {
             Some(201),
             None,
         ));
-        // Players CAN still damage both the Wither and guards!
+        assert!(should_cancel_damage_pair(
+            &st,
+            Some(303),
+            "minecraft:piglin",
+            "minecraft:mob_attack",
+            Some(302),
+            Some(302),
+        ));
+        assert!(should_cancel_damage_pair(
+            &st,
+            Some(202),
+            "minecraft:hoglin",
+            "minecraft:mob_attack",
+            Some(301),
+            Some(301),
+        ));
+        assert!(should_cancel_damage_pair(
+            &st,
+            Some(301),
+            "minecraft:zoglin",
+            "minecraft:fireball",
+            Some(201),
+            Some(888),
+        ));
+        // Players and Overworld defenders (e.g. Iron Golem 777) CAN still damage Nether mobs & Bosses!
         assert!(!should_cancel_damage_pair(
             &st,
-            Some(100),
-            "minecraft:wither",
+            Some(302),
+            "minecraft:wither_skeleton",
+            "minecraft:mob_attack",
+            Some(777),
+            Some(777),
+        ));
+        // Players CAN still damage both the Hoglin Sovereign and guards!
+        assert!(!should_cancel_damage_pair(
+            &st,
+            Some(101),
+            "minecraft:piglin_brute",
             "minecraft:player_attack",
             Some(999),
             Some(999),
